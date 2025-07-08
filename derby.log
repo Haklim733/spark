@@ -1,0 +1,13 @@
+----------------------------------------------------------------
+Mon Jul 07 16:42:07 PDT 2025:
+Booting Derby version The Apache Software Foundation - Apache Derby - 10.14.2.0 - (1828579): instance a816c00e-0197-e744-af75-00000dce42f0 
+on database directory /home/llee/projects/spark/metastore_db with class loader jdk.internal.loader.ClassLoaders$AppClassLoader@764c12b6 
+Loaded from file:/home/llee/projects/spark/.venv/lib/python3.12/site-packages/pyspark/jars/derby-10.14.2.0.jar
+java.vendor=Ubuntu
+java.runtime.version=21.0.7+6-Ubuntu-0ubuntu122.04
+user.dir=/home/llee/projects/spark
+os.name=Linux
+os.arch=amd64
+os.version=5.15.146.1-microsoft-standard-WSL2
+derby.system.home=null
+Database Class Loader started - derby.database.classpath=''

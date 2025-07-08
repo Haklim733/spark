@@ -1,0 +1,12 @@
+transform:
+  target: dev
+  outputs:
+    dev:
+      type: spark
+      method: thrift 
+      host: localhost
+      port: 10000
+      catalog: dbt 
+      schema: legal
+      threads: 4
+      connect_retries: 1

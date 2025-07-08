@@ -1,0 +1,57 @@
+
+version: 2
+
+sources:
+  - name: legal 
+    description: "Iceberg catalog tables"
+    tables:
+      - name: documents_snapshot
+        description: "Legal documents from staging branch"
+        columns:
+          - name: document_id
+            description: "Unique identifier for the document"
+            tests:
+              - not_null
+              - unique
+          - name: document_type
+            description: "Type of legal document (contract, legal_memo, court_filing, policy_document, legal_opinion)"
+          - name: generated_at
+            description: "When the document was generated (UTC ISO-8601)"
+            tests:
+              - not_null
+          - name: source
+            description: "Source system identifier (default: soli_legal_document_generator)"
+          - name: language
+            description: "Language of the document content (en, es, fr, de, it, pt)"
+          - name: file_size
+            description: "Size of the file in bytes, retrieved from MinIO metadata"
+          - name: method
+            description: "Processing method used for document ingestion (sequential, spark, local, parallel_batch, distributed)"
+          - name: schema_version
+            description: "Version of the metadata schema used"
+          - name: metadata_file_path
+            description: "Path to the metadata file in MinIO storage"
+          - name: raw_text
+            description: "Raw text content of the legal document"
+            tests:
+              - not_null
+          - name: file_path
+            description: "Path to the document file in MinIO storage"
+          - name: batch_id
+            description: "Links to batch_jobs table for operational tracking"
+          - name: job_id
+            description: "Job identifier for operational tracking and debugging"
+models:
+  - name: fct_chunked
+    description: "Legal documents"
+    columns:
+      - name: document_id
+        description: "The primary key for this table"
+        tests:
+          - not_null
+          - unique
+      - name: generated_at
+        description: "The date and time the document was generated"
+        tests:
+          - unique
+          - not_null

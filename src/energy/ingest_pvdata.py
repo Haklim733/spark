@@ -119,19 +119,12 @@ def main(
                     mode=InsertMode.OVERWRITE,
                 )
 
-                load_validation(
-                    spark,
-                    namespace,
-                    table_name,
-                    insert_results["total_records"],
-                    logger,
-                )
-
                 job_metrics = calculate_job_metrics(
                     insert_results=insert_results,
                     job_start_time=job_start_time,
                     hybrid_logger=logger,
-                    files_count=files_df.count(),
+                    files_count=file_count,  # Number of files
+                    records_count=files_df.count(),  # Number of records in those files
                 )
 
                 print(f"✅ Site data processing completed successfully")

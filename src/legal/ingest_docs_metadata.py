@@ -172,9 +172,7 @@ def main(
                 processed_df = process_metadata_files(metadata_df, job_id, logger)
                 processed_df = safe_cast_columns(
                     df=processed_df,
-                    columns=[
-                        "generated_at",
-                    ],
+                    columns=["generated_at"],
                     col_type=TimestampType,
                     logger=logger,
                 )
@@ -189,19 +187,12 @@ def main(
                     mode=InsertMode.OVERWRITE,
                 )
 
-                load_validation(
-                    spark,
-                    namespace,
-                    table_name,
-                    insert_results["total_records"],
-                    logger,
-                )
-
                 job_metrics = calculate_job_metrics(
                     insert_results=insert_results,
                     job_start_time=job_start_time,
                     hybrid_logger=logger,
-                    files_count=len(metadata_files),
+                    files_count=len(metadata_files),  # Number of metadata files
+                    records_count=metadata_df.count(),  # Number of records in those files
                 )
 
                 print(f"✅ Legal documents metadata processing completed successfully")

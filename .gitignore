@@ -7,7 +7,7 @@ data
 *.pyc
 **/logs
 **/.cache/
-.cursor
+.cursor/
 
 # duckdb
 *.db

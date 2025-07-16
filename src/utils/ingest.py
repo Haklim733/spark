@@ -15,7 +15,6 @@ from pyspark.sql.functions import (
     monotonically_increasing_id,
     lit,
 )
-from pyspark.sql.types import IntegerType
 from src.utils.logger import HybridLogger
 from src.utils.metrics import (
     Operation,
@@ -493,6 +492,7 @@ def calculate_job_metrics(
     job_start_time: float,
     hybrid_logger: Optional[HybridLogger] = None,
     files_count: int = 0,
+    records_count: int = 0,  # Add this parameter
     source_system: str = "unknown",
     job_type: str = "data_processing",
 ) -> Dict[str, Any]:
@@ -544,6 +544,7 @@ def calculate_job_metrics(
         # Core business metrics
         "files_discovered": files_count,
         "files_processed": files_count,  # Assuming all discovered files were processed
+        "records_discovered": records_count,  # Add this
         "records_processed": records_processed,
         "records_inserted": records_inserted,
         "records_failed": records_failed,

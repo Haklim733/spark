@@ -254,6 +254,57 @@ services:
       /init_minio.sh;
       tail -f /dev/null"
     restart: unless-stopped
+  # This service runs dagster-webserver, which loads your user code from the user code container.
+  # Since our instance uses the QueuedRunCoordinator, any runs submitted from the webserver will be put on
+  # a queue and later dequeued and launched by dagster-daemon.
+  dagster-webserver:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    entrypoint: ["dagster-webserver",  "-h", "0.0.0.0", "-p", "3000", "-w", "src/dagster/workspace.yaml"]
+    expose:
+      - '3000'
+    ports:
+      - '3000:3000'
+    environment:
+      DAGSTER_HOME: /opt/dagster/
+      DAGSTER_POSTGRES_USER: 'dagster_user'
+      DAGSTER_POSTGRES_PASSWORD: 'dagster_password'
+      DAGSTER_POSTGRES_DB: 'dagster'
+    volumes: 
+      - ./src:/opt/dagster/app/src
+      - ./src/dagster/dagster.yaml:/opt/dagster/dagster.yaml
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/io_manager_storage:/tmp/io_manager_storage
+    networks:
+      - spark-network 
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # This service runs the dagster-daemon process, which is responsible for taking runs
+  # off of the queue and launching them, as well as creating runs from schedules or sensors.
+  dagster-daemon:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    entrypoint: ["dagster-daemon", "run", "-w", "src/dagster/workspace.yaml"]
+    restart: on-failure
+    environment:
+      DAGSTER_POSTGRES_USER: 'admin'
+      DAGSTER_POSTGRES_PASSWORD: 'password'
+      DAGSTER_POSTGRES_DB: 'dagster'
+      DAGSTER_HOME: /opt/dagster
+    volumes: 
+      - ./src:/opt/dagster/app/src
+      - ./src/dagster/dagster.yaml:/opt/dagster/dagster.yaml
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/io_manager_storage:/tmp/io_manager_storage
+    networks:
+      - spark-network
+    depends_on:
+      postgres:
+        condition: service_healthy
 volumes:
   spark-logs:
   postgres_data:

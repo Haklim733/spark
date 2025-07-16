@@ -1,0 +1,6 @@
+load_from:
+  # Load user code from host filesystem (localhost)
+  - python_package:
+      location_name: "local_ingestion"
+      package_name: "src.dagster"
+      working_directory: "/opt/dagster/app"

@@ -1,0 +1,113 @@
+# Dagster Instance Configuration
+
+# Run storage - using PostgreSQL
+run_storage:
+  module: dagster_postgres.run_storage
+  class: PostgresRunStorage
+  config:
+    postgres_db:
+      hostname: postgres  # Changed from dagster_postgresql
+      username: admin     # Changed from dagster
+      password: password  # Changed from dagster
+      db_name: dagster
+      port: 5432
+
+# Event log storage - using PostgreSQL  
+event_log_storage:
+  module: dagster_postgres.event_log
+  class: PostgresEventLogStorage
+  config:
+    postgres_db:
+      hostname: postgres  # Changed from dagster_postgresql
+      username: admin     # Changed from dagster
+      password: password  # Changed from dagster
+      db_name: dagster
+      port: 5432
+
+# Schedule storage - using PostgreSQL
+schedule_storage:
+  module: dagster_postgres.schedule_storage
+  class: PostgresScheduleStorage
+  config:
+    postgres_db:
+      hostname: postgres  # Changed from dagster_postgresql
+      username: admin     # Changed from dagster
+      password: password  # Changed from dagster
+      db_name: dagster
+      port: 5432
+
+# Compute logs - local storage in container
+compute_logs:
+  module: dagster.core.storage.local_compute_log_manager
+  class: LocalComputeLogManager
+  config:
+    base_dir: /tmp/dagster/compute_logs
+
+# Local artifact storage
+local_artifact_storage:
+  module: dagster.core.storage.root
+  class: LocalArtifactStorage
+  config:
+    base_dir: /tmp/dagster/storage
+
+# Run launcher - default for Docker
+run_launcher:
+  module: dagster.core.launcher
+  class: DefaultRunLauncher
+
+# Scheduler - using daemon
+scheduler:
+  module: dagster.core.scheduler
+  class: DagsterDaemonScheduler
+
+# Run coordinator - default
+run_coordinator:
+  module: dagster.core.run_coordinator
+  class: DefaultRunCoordinator
+
+# Telemetry (disable if desired)
+telemetry:
+  enabled: false
+
+# Run monitoring
+run_monitoring:
+  enabled: true
+  poll_interval_seconds: 60
+
+# Auto-materialization settings
+auto_materialize:
+  enabled: true
+  minimum_interval_seconds: 3600
+  max_tick_retries: 3
+  use_sensors: true
+  use_threads: true
+  num_workers: 2
+
+# Sensor configuration
+sensors:
+  use_threads: true
+  num_workers: 4
+
+# Schedule configuration  
+schedules:
+  use_threads: true
+  num_workers: 4
+
+# Backfill configuration
+backfills:
+  use_threads: true
+  num_workers: 4
+
+# Code server configuration
+code_servers:
+  local_startup_timeout: 360
+
+# Retention policy
+retention:
+  schedule:
+    purge_after_days: 90
+  sensor:
+    purge_after_days:
+      skipped: 7
+      failure: 30
+      success: -1

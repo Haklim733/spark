@@ -24,9 +24,11 @@ CREATE EXTENSION IF NOT EXISTS "pg_stat_statements";
 
 -- Create the SQLMesh state database
 CREATE DATABASE sqlmesh;
+CREATE DATABASE dagster;
 
 -- Grant privileges to the admin user
 GRANT ALL PRIVILEGES ON DATABASE sqlmesh TO admin;
+GRANT ALL PRIVILEGES ON DATABASE dagster TO admin;
 
 -- Connect to sqlmesh database and create necessary extensions
 \c sqlmesh;

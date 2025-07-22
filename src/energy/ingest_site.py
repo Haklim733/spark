@@ -9,7 +9,7 @@ from typing import Optional
 
 from pyspark.sql import SparkSession
 from pyspark.sql.types import DoubleType
-from pyspark.sql.functions import lit
+from pyspark.sql.functions import lit, current_timestamp
 from src.utils.session import create_spark_session, SparkVersion
 from src.utils.logger import HybridLogger
 from src.utils.metrics import ErrorCode, Operation, OperationStatus
@@ -23,6 +23,7 @@ from src.utils.ingest import (
     load_validation,
     read_files,
     safe_cast_columns,
+    _safe_add_distributed_columns,
 )
 
 
@@ -52,7 +53,11 @@ def main(
         job_id = generate_job_id()
         job_start_time = time.time()
 
-        with HybridLogger(spark=spark, app_name=app_name, manage_spark=False) as logger:
+        with HybridLogger(
+            spark=spark,
+            app_name=app_name,
+            manage_spark=False,
+        ) as logger:
 
             try:
                 print("📋 Loading site data files...")
@@ -65,6 +70,9 @@ def main(
                 files_df = read_files(
                     spark, file_paths=file_path_pattern, logger=logger
                 )
+
+                # Add distributed processing columns
+                files_df = _safe_add_distributed_columns(files_df)
 
                 processed_df = safe_cast_columns(
                     df=files_df,
@@ -79,7 +87,13 @@ def main(
                     logger=logger,
                 )
 
+                # Add required columns
                 processed_df = processed_df.withColumn("job_id", lit(job_id))
+                processed_df = processed_df.withColumn("loaded_at", current_timestamp())
+                processed_df = processed_df.withColumn(
+                    "updated_at", current_timestamp()
+                )
+
                 insert_results = insert_records(
                     namespace=namespace,
                     table_name=table_name,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Site Data Processing Pipeline
-Processes site reference data and inserts into Iceberg site table
+PV Data Processing Pipeline
+Processes PV data and inserts into Iceberg pv_data table
 """
 import time
 from pathlib import Path
@@ -9,7 +9,7 @@ from typing import Optional
 
 from pyspark.sql import SparkSession
 from pyspark.sql.types import DoubleType, TimestampType, IntegerType
-from pyspark.sql.functions import lit
+from pyspark.sql.functions import lit, current_timestamp
 from src.utils.session import create_spark_session, SparkVersion
 from src.utils.logger import HybridLogger
 from src.utils.metrics import ErrorCode, Operation, OperationStatus
@@ -22,6 +22,7 @@ from src.utils.ingest import (
     count_files,
     read_files,
     safe_cast_columns,
+    _safe_add_distributed_columns,
 )
 
 
@@ -32,20 +33,19 @@ def main(
     limit: Optional[int] = None,
     spark_session: Optional[SparkSession] = None,
 ):
-    """Main function to process site data"""
-    app_name = Path(__file__).stem
+    """Simplified main function - let Spark handle adaptive partitioning"""
+    app_name = f"pv_data_ingest_{int(time.time())}"
 
-    # Use provided Spark session or create a new one
     if spark_session is not None:
         spark = spark_session
-        should_stop_spark = False  # Don't stop session we didn't create
+        should_stop_spark = False
     else:
         spark = create_spark_session(
             spark_version=SparkVersion.SPARK_CONNECT_3_5,
             app_name=app_name,
             catalog="iceberg",
         )
-        should_stop_spark = True  # Stop session we created
+        should_stop_spark = True
 
     try:
         job_id = generate_job_id()
@@ -53,15 +53,12 @@ def main(
 
         with HybridLogger(spark=spark, app_name=app_name, manage_spark=False) as logger:
 
-            print(f"🏢 Starting site data processing...")
-            print(f"📁 Source: s3://raw/pvdata")
-            print(f"🎯 Target: energy.pv_data")
+            print(f"☀️ Starting PV data processing...")
+            print(f"📁 Source: {file_path_pattern}")
+            print(f"🎯 Target: {namespace}.{table_name}")
             print(f"📋 Job ID: {job_id}")
 
             try:
-                print("📋 Loading site data files...")
-                file_count = count_files(spark, file_path_pattern, logger, limit)
-
                 check_table_exists(spark, namespace, table_name, logger)
 
                 extraction_rules = {
@@ -71,12 +68,23 @@ def main(
                     "day": r"day=(\d+)",
                 }
 
+                # Just read the files - let Spark's AQE handle partitioning
+                print("📋 Reading PV data files...")
                 files_df = read_files(
                     spark=spark,
                     file_paths=file_path_pattern,
                     extraction_rules=extraction_rules,
                     logger=logger,
+                    limit=limit,
                 )
+
+                # Cache and process normally
+                files_df = files_df.cache()
+                file_count = files_df.select("file_path").distinct().count()
+                print(f"✅ Found {file_count} unique files")
+
+                # Add distributed processing columns
+                files_df = _safe_add_distributed_columns(files_df)
 
                 processed_df = safe_cast_columns(
                     df=files_df,
@@ -107,7 +115,13 @@ def main(
                     logger=logger,
                 )
 
+                # Add required columns
                 processed_df = processed_df.withColumn("job_id", lit(job_id))
+                processed_df = processed_df.withColumn("loaded_at", current_timestamp())
+                processed_df = processed_df.withColumn(
+                    "updated_at", current_timestamp()
+                )
+
                 print(processed_df.printSchema())
 
                 insert_results = insert_records(
@@ -126,7 +140,7 @@ def main(
                     records_count=files_df.count(),  # Number of records in those files
                 )
 
-                print(f"✅ Site data processing completed successfully")
+                print(f"✅ PV data processing completed successfully")
                 print(
                     f"📊 Job metrics: {job_metrics['job_status']} - {job_metrics['records_inserted']} records"
                 )
@@ -134,26 +148,6 @@ def main(
                 # Return job metrics for potential Dagster asset dependency
                 return job_metrics
 
-            except FileNotFoundError as e:
-                logger.log(
-                    Operation.FILE_READ.value,
-                    OperationStatus.FAILURE.value,
-                    {
-                        "error_code": ErrorCode.FILE_NOT_FOUND.value,
-                        "source_path": file_path_pattern,
-                    },
-                )
-                raise
-            except PermissionError as e:
-                logger.log(
-                    Operation.FILE_READ.value,
-                    OperationStatus.FAILURE.value,
-                    {
-                        "error_code": ErrorCode.PERMISSION_DENIED.value,
-                        "source_path": file_path_pattern,
-                    },
-                )
-                raise
             except Exception as e:
                 logger.log(
                     Operation.FILE_READ.value,
@@ -161,12 +155,13 @@ def main(
                     {
                         "error_code": ErrorCode.PROCESSING_ERROR.value,
                         "context": "pv_data_processing",
+                        "error_message": str(e),
                     },
                 )
                 raise
 
     except Exception as e:
-        print(f"❌ Error in site data processing: {e}")
+        print(f"❌ Error in PV data processing: {e}")
         raise
     finally:
         if should_stop_spark:

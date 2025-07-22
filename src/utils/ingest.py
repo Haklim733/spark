@@ -14,6 +14,7 @@ from pyspark.sql.functions import (
     spark_partition_id,
     monotonically_increasing_id,
     lit,
+    StringType,
 )
 from src.utils.logger import HybridLogger
 from src.utils.metrics import (
@@ -34,31 +35,77 @@ class InsertMode(Enum):
 
 
 def _safe_add_partition_info(df: DataFrame, logger: Optional[HybridLogger] = None):
-    """Safely add partition info for Spark Connect compatibility"""
+    """Get partition summary info with minimal overhead - Spark Connect compatible"""
     try:
-        # Try to add partition information for debugging
-        df_with_partition = df.withColumn("spark_partition_id", spark_partition_id())
-        partition_stats = (
-            df_with_partition.groupBy("spark_partition_id")
-            .count()
-            .withColumnRenamed("count", "record_count")  # Rename to avoid confusion
-            .collect()
-        )
+        # Create a temp view for SQL-based analysis
+        temp_view_name = f"partition_analysis_{int(time.time() * 1000)}"
+        df.createOrReplaceTempView(temp_view_name)
 
-        return [
-            {
-                "partition_id": row.spark_partition_id,
-                "record_count": row.record_count,  # Now uses the renamed column
-            }
-            for row in partition_stats
-        ]
+        # Use SQL to get partition summary (no expensive collect of all partition data)
+        partition_summary_sql = f"""
+        SELECT 
+            COUNT(DISTINCT partition_id) as total_partitions,
+            COUNT(*) as total_records,
+            AVG(records_per_partition) as avg_records_per_partition,
+            MAX(records_per_partition) as max_records_per_partition,
+            MIN(records_per_partition) as min_records_per_partition
+        FROM (
+            SELECT 
+                spark_partition_id() as partition_id,
+                COUNT(*) as records_per_partition
+            FROM {temp_view_name}
+            GROUP BY spark_partition_id()
+        ) partition_stats
+        """
+
+        # Execute and get single summary row (very low overhead)
+        spark = df.sparkSession
+        summary = spark.sql(partition_summary_sql).collect()[0]
+
+        # Clean up temp view
+        spark.catalog.dropTempView(temp_view_name)
+
+        # Return summary statistics instead of detailed partition list
+        partition_summary = {
+            "total_partitions": summary.total_partitions,
+            "total_records": summary.total_records,
+            "avg_records_per_partition": round(summary.avg_records_per_partition, 2),
+            "max_records_per_partition": summary.max_records_per_partition,
+            "min_records_per_partition": summary.min_records_per_partition,
+            "partition_balance_ratio": (
+                summary.min_records_per_partition / summary.max_records_per_partition
+                if summary.max_records_per_partition > 0
+                else 0
+            ),
+            "partition_skew_detected": (
+                summary.max_records_per_partition
+                > (summary.avg_records_per_partition * 2)
+                if summary.avg_records_per_partition > 0
+                else False
+            ),
+        }
+
+        if logger:
+            logger.log(
+                "partition_analysis",
+                "info",
+                {
+                    "partition_summary": partition_summary,
+                    "analysis_method": "sql_summary_low_overhead",
+                },
+            )
+
+        return partition_summary
+
     except Exception as e:
         if logger:
-            print(
-                f"Warning: Could not add partition info (Spark Connect limitation): {e}"
+            logger.log(
+                "partition_analysis",
+                "warning",
+                {"error_message": str(e), "analysis_method": "failed_sql_summary"},
             )
-        # Return empty list if partition functions not available
-        return []
+        # Return empty dict if partition analysis fails
+        return {}
 
 
 def _safe_add_distributed_columns(df: DataFrame):
@@ -84,7 +131,12 @@ def count_files(
 ) -> int:
     """Count input files without reading data - for inputs_discovered metric"""
     try:
-        files_df = spark.read.format(method).load(path_pattern).select("path")
+
+        files_df = (
+            spark.read.format(method)
+            .load(path_pattern)
+            .select(col("path").alias("file_path"))
+        )
 
         if limit:
             files_df = files_df.limit(limit)
@@ -92,8 +144,8 @@ def count_files(
         file_count = int(files_df.count())
 
         if logger:
-            # Safely get partition distribution for debugging
-            partition_distribution = _safe_add_partition_info(files_df, logger)
+            # Now uses low-overhead partition summary instead of expensive collect
+            partition_summary = _safe_add_partition_info(files_df, logger)
 
             logger.log(
                 Operation.FILE_LIST.value,
@@ -102,7 +154,7 @@ def count_files(
                     "path_pattern": path_pattern,
                     "limit": limit,
                     "file_count": file_count,
-                    "partition_distribution": partition_distribution,
+                    "partition_summary": partition_summary,  # Summary instead of full distribution
                 },
             )
 
@@ -138,83 +190,85 @@ def read_files(
     mode: str = "parquet",
     extraction_rules: dict[str, str] = {},
     logger: Optional[HybridLogger] = None,
+    limit: Optional[int] = None,
 ) -> DataFrame:
     """Read files and extract metadata in single operation - one row per file"""
+
+    # Start timing if logger provided
+    if logger:
+        logger.start_operation("file_io", "read_files")
+
     try:
         # Handle different modes appropriately
         if mode == "text":
-            # For text files, use binaryFile to read each file as a single row
             data_df = spark.read.format("binaryFile").load(file_paths)
-            data_df = data_df.withColumn("raw_text", col("content").cast("string"))
-            data_df = data_df.withColumnRenamed("path", "file_path")
+
+            if limit:
+                print(f"📋 Limiting to {limit} files")
+                data_df = data_df.limit(limit)
+
+            data_df = (
+                data_df.withColumn("raw_text", col("content").cast(StringType()))
+                .drop("content")
+                .withColumnRenamed("path", "file_path")
+            )
 
         elif mode == "json":
-            data_df = spark.read.format("json").load(file_paths)
-            data_df = data_df.withColumn("file_path", input_file_name())
+            data_df = spark.read.json(file_paths).withColumn(
+                "file_path", input_file_name()
+            )
 
-        else:
-            # For other formats (parquet, etc.), use the original logic
-            data_df = spark.read.format(mode).load(file_paths)
-            data_df = data_df.withColumn("file_path", input_file_name())
+            if limit:
+                print(f"📋 Limiting to {limit} files")
+                data_df = data_df.limit(limit)
 
-        # Extract metadata from file paths in same operation
+        else:  # parquet and other formats
+            data_df = (
+                spark.read.format(mode)
+                .load(file_paths)
+                .withColumn("file_path", input_file_name())
+            )
+            if limit:
+                print(f"📋 Limiting to {limit} files")
+                data_df = data_df.limit(limit)
+
         if extraction_rules:
-            for column_name, regex_pattern in extraction_rules.items():
+
+            for field_name, pattern in extraction_rules.items():
                 data_df = data_df.withColumn(
-                    column_name,
-                    regexp_extract(col("file_path"), regex_pattern, 1),
+                    field_name, regexp_extract(col("file_path"), pattern, 1)
                 )
 
-        print(f"✅ Data loaded with columns: {data_df.columns}")
-
+        # Only log row_count if you already have it from business logic
         if logger:
-            # Safely get partition distribution for debugging
-            partition_distribution = _safe_add_partition_info(data_df, logger)
-
             logger.log(
-                Operation.FILE_READ.value,
-                OperationStatus.SUCCESS.value,
+                "read_files",
+                "success",
                 {
-                    "operation": "read_files_with_extraction",
+                    "rows_read": "not_computed",
+                    "file_pattern": file_paths,
                     "mode": mode,
-                    "extracted_columns": (
+                    "limit_applied": limit,
+                    "extraction_rules": (
                         list(extraction_rules.keys()) if extraction_rules else []
                     ),
-                    "total_records": data_df.count(),
-                    "partition_distribution": partition_distribution,
                 },
+            )
+            logger.end_operation(
+                "read_files",
+                {"rows_read": "not_computed", "file_pattern": file_paths, "mode": mode},
             )
 
         return data_df
 
     except Exception as e:
         if logger:
-            # Try to get some distributed context even in error case
-            try:
-                spark_context = spark.sparkContext
-                app_id = spark_context.applicationId
-                default_parallelism = spark_context.defaultParallelism
-                distributed_context = {
-                    "spark_app_id": app_id,
-                    "default_parallelism": default_parallelism,
-                }
-            except:
-                distributed_context = {}
-
             logger.log(
-                Operation.FILE_READ.value,
-                OperationStatus.ERROR.value,
-                {
-                    "error_code": ErrorCode.FILE_LISTING_ERROR.value,
-                    "error_message": str(e),
-                    "file_paths": file_paths,
-                    "mode": mode,
-                    "extracted_columns": (
-                        list(extraction_rules.keys()) if extraction_rules else []
-                    ),
-                    **distributed_context,
-                },
+                "read_files",
+                "error",
+                {"file_pattern": file_paths, "mode": mode, "error": str(e)},
             )
+            logger.end_operation("read_files", {"error": str(e), "failed": True})
         raise
 
 
@@ -241,16 +295,12 @@ def safe_cast_columns(
             expressions.append(col(col_name))
 
     if logger:
-        # Safely get partition distribution for debugging
-        partition_distribution = _safe_add_partition_info(df, logger)
-
         logger.log(
             Operation.DATAFRAME_OPERATION.value,
             OperationStatus.SUCCESS.value,
             {
                 "columns_cast": columns,
                 "target_type": str(col_type()),
-                "partition_distribution": partition_distribution,
             },
         )
 
@@ -285,9 +335,6 @@ def insert_records(
         insertion_time = time.time() - insertion_start
         records_processed = int(data.count())
 
-        # Safely get partition distribution for debugging
-        partition_distribution = _safe_add_partition_info(data, hybrid_logger)
-
         # Log successful insertion
         hybrid_logger.log(
             Operation.TABLE_INSERT.value,
@@ -297,7 +344,6 @@ def insert_records(
                 OperationMetric.EXECUTION_TIME_MS.value: int(insertion_time * 1000),
                 "table_name": table_name,
                 "insert_mode": mode.value,
-                "partition_distribution": partition_distribution,
             },
         )
 
@@ -312,9 +358,6 @@ def insert_records(
     except Exception as e:
         insertion_time = time.time() - insertion_start
 
-        # Try to get partition info even in error case for debugging
-        partition_distribution = _safe_add_partition_info(data, hybrid_logger)
-
         hybrid_logger.log(
             Operation.TABLE_INSERT.value,
             OperationStatus.ERROR.value,
@@ -324,7 +367,6 @@ def insert_records(
                 OperationMetric.EXECUTION_TIME_MS.value: int(insertion_time * 1000),
                 "error_message": str(e),
                 "insert_mode": mode.value,
-                "partition_distribution": partition_distribution,
             },
         )
 

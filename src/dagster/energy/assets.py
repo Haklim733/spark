@@ -35,9 +35,9 @@ class EnergyDataConfig(Config):
 
     # Database configuration
     namespace: str = "energy"
-    pvdata_table: str = "pvdata"
-    site_table: str = "site"
-    system_table: str = "system"
+    pvdata_table: str = "pv_data"
+    site_table: str = "pv_site"
+    system_table: str = "pv_system"
 
     # Processing limits
     limit: Optional[int] = None  # No limit by default
@@ -168,7 +168,7 @@ def energy_site_data(
     config: EnergyDataConfig,
 ) -> MaterializeResult:
     """
-    Process energy site data files and insert into energy.site table
+    Process energy site data files and insert into table
     """
     logger = get_dagster_logger()
 
@@ -281,7 +281,7 @@ def energy_system_data(
 
 @asset(
     group_name="energy_ingestion",
-    description="Process energy PV data into energy.pvdata table",
+    description="Process energy PV data into table",
     compute_kind="spark",
     deps=[energy_pvdata_files_discovered],
 )
@@ -290,7 +290,7 @@ def energy_pvdata(
     config: EnergyDataConfig,
 ) -> MaterializeResult:
     """
-    Process energy PV data files and insert into energy.pvdata table
+    Process energy PV data files and insert into table
     """
     logger = get_dagster_logger()
 

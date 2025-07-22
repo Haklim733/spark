@@ -127,7 +127,11 @@ def main(
         job_id = generate_job_id()
         job_start_time = time.time()
 
-        with HybridLogger(spark=spark, app_name=app_name, manage_spark=False) as logger:
+        with HybridLogger(
+            spark=spark,
+            app_name=app_name,
+            manage_spark=False,
+        ) as logger:
 
             print(f"📋 Starting legal documents metadata processing...")
             print(f"📁 Source: s3://raw/docs/legal (metadata files only)")

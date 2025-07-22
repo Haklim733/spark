@@ -39,7 +39,7 @@ def test_namespace(spark_session):
 @pytest.fixture(scope="session")
 def pv_data_table(spark_session, ddl_loader, test_namespace):
     """Create pv_data table using DDL loader"""
-    ddl_content = ddl_loader.load_ddl("pvdata.sql")
+    ddl_content = ddl_loader.load_ddl("pv_data.sql")
     print(f"Original DDL:\n{ddl_content}")
 
     ddl = ddl_loader.modify_ddl(
@@ -56,7 +56,7 @@ def pv_data_table(spark_session, ddl_loader, test_namespace):
 @pytest.fixture(scope="session")
 def pv_system_table(spark_session, ddl_loader, test_namespace):
     """Create pv_system table using DDL loader"""
-    ddl_content = ddl_loader.load_ddl("system.sql")
+    ddl_content = ddl_loader.load_ddl("pv_system.sql")
     ddl = ddl_loader.modify_ddl(
         ddl_content=ddl_content,
         table_name="energy.pv_system",
@@ -69,7 +69,7 @@ def pv_system_table(spark_session, ddl_loader, test_namespace):
 @pytest.fixture(scope="session")
 def pv_site_table(spark_session, ddl_loader, test_namespace):
     """Create pv_site table using DDL loader"""
-    ddl_content = ddl_loader.load_ddl("site.sql")
+    ddl_content = ddl_loader.load_ddl("pv_site.sql")
     ddl = ddl_loader.modify_ddl(
         ddl_content=ddl_content,
         table_name="energy.pv_site",

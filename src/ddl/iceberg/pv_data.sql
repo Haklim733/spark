@@ -9,10 +9,18 @@ CREATE OR REPLACE TABLE energy.pv_data (
     year INT,
     month INT,
     day INT,
-    job_id STRING COMMENT 'Job identifier for operational tracking and debugging'
+    job_id STRING COMMENT 'Job identifier for operational tracking and debugging',
+    
+    -- Audit fields
+    loaded_at TIMESTAMP COMMENT 'Record loaded timestamp',
+    updated_at TIMESTAMP COMMENT 'Record last update timestamp',
+    
+    -- Distributed processing metadata (for debugging/lineage)
+    spark_partition_id INTEGER COMMENT 'Spark partition that processed this record',
+    task_execution_id BIGINT COMMENT 'Unique task execution identifier for distributed debugging'
 )
 USING iceberg
-PARTITIONED BY (year, month, day)
+PARTITIONED BY (system_id, year, month, day)
 TBLPROPERTIES (
     'branch.enabled' = 'true',
     'write.format.default' = 'parquet',

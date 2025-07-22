@@ -24,10 +24,9 @@ from src.utils.ingest import (
     check_table_exists,
     generate_job_id,
     insert_records,
-    list_files,
-    load_validation,
     read_files,
     _safe_add_distributed_columns,
+    count_files,
 )
 
 
@@ -43,10 +42,12 @@ def process_content_files(content_df, job_id: str, logger):
     processed_df = content_df.select(
         col("document_id").cast(StringType()),
         col("document_type").cast(StringType()),
-        col("value").cast(StringType()).alias("raw_text"),
+        col("raw_text").cast(StringType()),
         col("file_path").cast(StringType()),
         lit(job_id).cast(StringType()).alias("job_id"),
-        length(col("value")).cast(LongType()).alias("text_length"),
+        length(col("raw_text"))
+        .cast(LongType())
+        .alias("text_length"),  # Changed from "value" to "raw_text"
         current_timestamp().alias("loaded_at"),
         current_timestamp().alias("updated_at"),
         # Use the safely added distributed processing columns
@@ -119,66 +120,18 @@ def main(
                     "day": r"s3a:\/\/raw\/docs\/legal\/\d{6}(\d{2})\/",  # Extract day from date folder
                 }
 
-                # List all files first
-                all_files, files_count = list_files(
-                    spark,
-                    file_path_pattern,
-                    logger,
+                # Count files first
+                files_count = count_files(
+                    spark=spark,
+                    path_pattern=file_path_pattern,
+                    logger=logger,
                     limit=limit,
                 )
 
-                # DEBUG: Show what files were found
-                print(f"📋 DEBUG: Found {len(all_files)} total files")
-                if all_files:
-                    print("📋 DEBUG: Sample file paths:")
-                    for i, file_path in enumerate(
-                        all_files[:10]
-                    ):  # Show first 10 files
-                        print(f"  {i+1}. {file_path}")
-
-                content_files = [f for f in all_files if f.endswith(".json")]
-                print(f"📄 Found {len(content_files)} content files (.json files)")
-
-                # If no .txt files, let's check what file extensions we have
-                if not content_files:
-                    print("📋 DEBUG: No .txt files found. Checking file extensions:")
-                    extensions = {}
-                    for file_path in all_files:
-                        ext = (
-                            file_path.split(".")[-1]
-                            if "." in file_path
-                            else "no_extension"
-                        )
-                        extensions[ext] = extensions.get(ext, 0) + 1
-
-                    for ext, count in extensions.items():
-                        print(f"  .{ext}: {count} files")
-
-                    # If we have other text-like files, include them
-                    text_extensions = [".txt", ".text", ".md"]
-                    content_files = [
-                        f
-                        for f in all_files
-                        if any(f.endswith(ext) for ext in text_extensions)
-                    ]
-                    print(
-                        f"📄 Expanded search: Found {len(content_files)} content files with text extensions"
-                    )
-
-                if not content_files:
-                    print(
-                        "❌ No content files found. Check the file path pattern and file structure."
-                    )
-                    return {
-                        "job_status": "failed",
-                        "records_inserted": 0,
-                        "error": "No content files found",
-                    }
-
-                # Read content files (text)
+                # Then read files using the same pattern
                 content_df = read_files(
                     spark=spark,
-                    file_paths=content_files,
+                    file_paths=file_path_pattern,  # Pass the pattern directly
                     mode="text",
                     extraction_rules=extraction_rules,
                     logger=logger,
@@ -254,5 +207,5 @@ if __name__ == "__main__":
     main(
         namespace="legal",
         table_name="docs",
-        file_path_pattern="s3a://raw/docs/legal/**/**/*.txt",
+        file_path_pattern="s3a://raw/docs/legal/**/**/content/*.txt",
     )

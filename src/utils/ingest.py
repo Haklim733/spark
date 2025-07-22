@@ -75,23 +75,21 @@ def _safe_add_distributed_columns(df: DataFrame):
         )
 
 
-def list_files(
+def count_files(
     spark: SparkSession,
     path_pattern: str,
     logger: Optional[HybridLogger] = None,
     limit: Optional[int] = None,
     method: str = "binaryFile",
-    metadata: list[str] = ["path"],
-) -> tuple[list[str], int]:
+) -> int:
     """Count input files without reading data - for inputs_discovered metric"""
     try:
-        files_df = spark.read.format(method).load(path_pattern).select(*metadata)
+        files_df = spark.read.format(method).load(path_pattern).select("path")
 
         if limit:
             files_df = files_df.limit(limit)
 
         file_count = int(files_df.count())
-        file_paths = [row.path for row in files_df.collect()]
 
         if logger:
             # Safely get partition distribution for debugging
@@ -108,7 +106,7 @@ def list_files(
                 },
             )
 
-        return file_paths, file_count
+        return file_count
 
     except Exception as e:
         if logger:
@@ -136,22 +134,31 @@ def list_files(
 
 def read_files(
     spark: SparkSession,
-    file_paths: list[str],
+    file_paths: str,
     mode: str = "parquet",
     extraction_rules: dict[str, str] = {},
     logger: Optional[HybridLogger] = None,
 ) -> DataFrame:
-    """Optimized: Read files and extract metadata in single operation"""
+    """Read files and extract metadata in single operation - one row per file"""
     try:
-        data_df = spark.read.format(mode).load(file_paths)
+        # Handle different modes appropriately
+        if mode == "text":
+            # For text files, use binaryFile to read each file as a single row
+            data_df = spark.read.format("binaryFile").load(file_paths)
+            data_df = data_df.withColumn("raw_text", col("content").cast("string"))
+            data_df = data_df.withColumnRenamed("path", "file_path")
 
-        # Add source file path for tracking and extraction
-        data_df = data_df.withColumn("file_path", input_file_name())
+        elif mode == "json":
+            data_df = spark.read.format("json").load(file_paths)
+            data_df = data_df.withColumn("file_path", input_file_name())
+
+        else:
+            # For other formats (parquet, etc.), use the original logic
+            data_df = spark.read.format(mode).load(file_paths)
+            data_df = data_df.withColumn("file_path", input_file_name())
 
         # Extract metadata from file paths in same operation
         if extraction_rules:
-            print(f"   Extracting metadata: {list(extraction_rules.keys())}")
-
             for column_name, regex_pattern in extraction_rules.items():
                 data_df = data_df.withColumn(
                     column_name,

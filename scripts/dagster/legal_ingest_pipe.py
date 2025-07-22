@@ -14,7 +14,7 @@ def run_pipeline(limit: int | None = None):
     """Run the complete legal documents ingestion pipeline"""
 
     config = LegalDocsConfig(
-        content_pattern="s3a://raw/docs/legal/**/**/*.txt",
+        content_pattern="s3a://raw/docs/legal/**/**/**/*.txt",
         metadata_pattern="s3a://raw/docs/legal/**/**/metadata/*.json",
         namespace="legal",
         content_table="docs",

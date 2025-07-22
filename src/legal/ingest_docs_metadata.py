@@ -25,8 +25,7 @@ from src.utils.ingest import (
     check_table_exists,
     generate_job_id,
     insert_records,
-    list_files,
-    load_validation,
+    count_files,
     read_files,
     safe_cast_columns,
     _safe_add_distributed_columns,
@@ -54,18 +53,18 @@ def process_metadata_files(metadata_df, job_id: str, logger):
         col("document_type").cast(StringType()),
         # Extract from JSON with fallback to schema defaults
         coalesce(
-            get_json_object(col("value"), "$.source"),
+            get_json_object(col("raw_text"), "$.source"),
             lit("soli_legal_document_generator"),
         )
         .cast(StringType())
         .alias("source"),
-        coalesce(get_json_object(col("value"), "$.language"), lit("en"))
+        coalesce(get_json_object(col("raw_text"), "$.language"), lit("en"))
         .cast(StringType())
         .alias("language"),
-        coalesce(get_json_object(col("value"), "$.file_size"), lit(0))
+        coalesce(get_json_object(col("raw_text"), "$.file_size"), lit(0))
         .cast(LongType())
         .alias("file_size"),
-        coalesce(get_json_object(col("value"), "$.method"), lit("spark"))
+        coalesce(get_json_object(col("raw_text"), "$.method"), lit("spark"))
         .cast(StringType())
         .alias("method"),
         lit(SCHEMA_VERSION).cast(StringType()).alias("schema_version"),
@@ -73,7 +72,7 @@ def process_metadata_files(metadata_df, job_id: str, logger):
         # REMOVED batch_id - table doesn't expect it
         lit(job_id).cast(StringType()).alias("job_id"),
         coalesce(
-            get_json_object(col("value"), "$.generated_at"), current_timestamp()
+            get_json_object(col("raw_text"), "$.generated_at"), current_timestamp()
         ).alias("generated_at"),
         current_timestamp().alias("loaded_at"),
         current_timestamp().alias("updated_at"),
@@ -148,21 +147,19 @@ def main(
                 }
 
                 # List metadata files only
-                all_files, files_count = list_files(
+                files_count = count_files(
                     spark,
                     file_path_pattern,
                     logger,
                     limit=limit,
                 )
 
-                # Filter for metadata files only
-                metadata_files = [f for f in all_files if "/metadata/" in f]
-                print(f"📋 Found {len(metadata_files)} metadata files")
+                print(f"📋 Found {files_count} metadata files")
 
                 # Read metadata files as TEXT (not JSON) so we can use get_json_object
                 metadata_df = read_files(
                     spark=spark,
-                    file_paths=metadata_files,
+                    file_paths=file_path_pattern,
                     mode="text",  # Back to text mode for get_json_object
                     extraction_rules=extraction_rules,
                     logger=logger,
@@ -191,7 +188,7 @@ def main(
                     insert_results=insert_results,
                     job_start_time=job_start_time,
                     hybrid_logger=logger,
-                    files_count=len(metadata_files),  # Number of metadata files
+                    files_count=files_count,  # Number of metadata files
                     records_count=metadata_df.count(),  # Number of records in those files
                 )
 

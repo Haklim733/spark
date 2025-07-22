@@ -19,8 +19,7 @@ from src.utils.ingest import (
     check_table_exists,
     generate_job_id,
     insert_records,
-    list_files,
-    load_validation,
+    count_files,
     read_files,
     safe_cast_columns,
 )
@@ -61,7 +60,7 @@ def main(
 
             try:
                 print("📋 Loading site data files...")
-                files, file_count = list_files(spark, file_path_pattern, logger, limit)
+                file_count = count_files(spark, file_path_pattern, logger, limit)
 
                 check_table_exists(spark, namespace, table_name, logger)
 
@@ -74,7 +73,7 @@ def main(
 
                 files_df = read_files(
                     spark=spark,
-                    file_paths=files,
+                    file_paths=file_path_pattern,
                     extraction_rules=extraction_rules,
                     logger=logger,
                 )

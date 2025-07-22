@@ -2,9 +2,7 @@
 FROM python:3.12-slim-bookworm AS builder
 
 # Install system dependencies for building
-RUN apt-get update && apt-get install -y \
-    curl \
-    git \
+RUN apt-get update && apt-get install -y curl git \
     && rm -rf /var/lib/apt/lists/*
 
 # Install uv
@@ -25,7 +23,7 @@ FROM python:3.12-slim-bookworm
 
 # Install only runtime dependencies
 RUN apt-get update && apt-get install -y \
-    libpq5 \
+    libpq5 curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the virtual environment from builder

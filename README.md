@@ -36,4 +36,8 @@ The data is stored in minio and the iceberg tables are created with Spark. A pys
 2. create_tables.py: create iceberg tables (pyspark)
 3. insert_tables.py: insert legal documents into iceberg table (pyspark)
 4. transformations: sqlmesh 
-5. dagster: dagster pipeline to orchestrate (forthcoming) 
+5. dagster: dagster pipeline to orchestrate
+
+## Notes
+### Dagster
+Changes to assets will require full dagster-webserver restart 

@@ -14,8 +14,8 @@ from dagster import (
     MaterializeResult,
     MetadataValue,
     get_dagster_logger,
+    AssetKey,
 )
-from pyspark.sql import SparkSession
 
 from src.legal.ingest_docs import main as content_main
 from src.legal.ingest_docs_metadata import main as metadata_main
@@ -26,7 +26,7 @@ class LegalDocsConfig(Config):
     """Configuration for legal documents ingestion"""
 
     # File path patterns
-    content_pattern: str = "s3a://raw/docs/legal/**/**/*.txt"
+    content_pattern: str = "s3a://raw/docs/legal/**/**/content/*.txt"
     metadata_pattern: str = "s3a://raw/docs/legal/**/**/metadata/*.json"
 
     # Database configuration
@@ -65,15 +65,15 @@ def legal_files_discovered(
     try:
         # List content files
         content_files_df = spark.read.format("binaryFile").load(config.content_pattern)
-        content_count = content_files_df.count()
+        content_count = int(content_files_df.count())
 
         # List metadata files
         metadata_files_df = spark.read.format("binaryFile").load(
             config.metadata_pattern
         )
-        metadata_count = metadata_files_df.count()
+        metadata_count = int(metadata_files_df.count())
 
-        total_files = content_count + metadata_count
+        total_files = int(content_count + metadata_count)
 
         logger.info(
             f"📁 Discovered {content_count} content files and {metadata_count} metadata files"
@@ -88,6 +88,9 @@ def legal_files_discovered(
                 "metadata_pattern": MetadataValue.text(config.metadata_pattern),
             }
         )
+    except Exception as e:
+        logger.error(f"❌ Legal files discovery failed: {e}")
+        raise
 
     finally:
         spark.stop()
@@ -113,7 +116,6 @@ def legal_docs_content(
     try:
         logger.info(f"📄 Starting legal documents content processing...")
 
-        # Run content ingestion
         job_metrics = content_main(
             namespace=config.namespace,
             table_name=config.content_table,
@@ -151,13 +153,7 @@ def legal_docs_content(
 
     except Exception as e:
         logger.error(f"❌ Content processing failed: {e}")
-        return MaterializeResult(
-            metadata={
-                "error": MetadataValue.text(str(e)),
-                "job_status": MetadataValue.text("failed"),
-                "execution_time_seconds": MetadataValue.float(time.time() - start_time),
-            }
-        )
+        raise  # This will fail the step and the pipeline
 
 
 @asset(
@@ -218,13 +214,7 @@ def legal_docs_metadata(
 
     except Exception as e:
         logger.error(f"❌ Metadata processing failed: {e}")
-        return MaterializeResult(
-            metadata={
-                "error": MetadataValue.text(str(e)),
-                "job_status": MetadataValue.text("failed"),
-                "execution_time_seconds": MetadataValue.float(time.time() - start_time),
-            }
-        )
+        raise  # This will fail the step and the pipeline
 
 
 @asset(
@@ -242,7 +232,7 @@ def legal_docs_content_validation(
 
     # Get job metrics from content data asset
     content_metrics = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("legal_docs_content")
+        AssetKey("legal_docs_content")
     ).dagster_event.event_specific_data.materialization.metadata
 
     expected_records = content_metrics.get(
@@ -261,12 +251,16 @@ def legal_docs_content_validation(
         actual_count = (
             spark.sql(
                 f"SELECT COUNT(*) as count FROM {config.namespace}.{config.content_table}"
-            )
-            .collect()[0]
-            .count
-        )
+            ).collect()[0]
+        )["count"]
 
         validation_passed = actual_count == expected_records
+
+        # FAIL THE PIPELINE IF VALIDATION FAILS
+        if not validation_passed:
+            error_msg = f"Content Validation Failed: expected {expected_records}, got {actual_count}"
+            logger.error(f"❌ {error_msg}")
+            raise Exception(error_msg)
 
         latest_load = (
             spark.sql(
@@ -277,23 +271,17 @@ def legal_docs_content_validation(
         )
 
         # Get unique document count for data consistency check
-        unique_documents = (
-            spark.sql(
-                f"SELECT COUNT(DISTINCT document_id) as count FROM {config.namespace}.{config.content_table}"
-            )
-            .collect()[0]
-            .count
-        )
+        unique_documents = spark.sql(
+            f"SELECT COUNT(DISTINCT document_id) as count FROM {config.namespace}.{config.content_table}"
+        ).collect()[0]["count"]
 
         logger.info(
-            f"📄 Content Validation: {actual_count}/{expected_records} ({'✅' if validation_passed else '❌'})"
+            f"📄 Content Validation: {actual_count}/{expected_records} (✅ PASSED)"
         )
 
         return MaterializeResult(
             metadata={
-                "validation_status": MetadataValue.text(
-                    "passed" if validation_passed else "failed"
-                ),
+                "validation_status": MetadataValue.text("passed"),
                 "expected_records": MetadataValue.int(expected_records),
                 "actual_records": MetadataValue.int(actual_count),
                 "unique_documents": MetadataValue.int(unique_documents),
@@ -304,6 +292,9 @@ def legal_docs_content_validation(
                 ),
             }
         )
+    except Exception as e:
+        logger.error(f"❌ Content validation failed: {e}")
+        raise
     finally:
         spark.stop()
 
@@ -323,7 +314,7 @@ def legal_docs_metadata_validation(
 
     # Get job metrics from metadata asset
     metadata_metrics = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("legal_docs_metadata")
+        AssetKey("legal_docs_metadata")
     ).dagster_event.event_specific_data.materialization.metadata
 
     expected_records = metadata_metrics.get(
@@ -341,15 +332,17 @@ def legal_docs_metadata_validation(
     )
 
     try:
-        actual_count = (
-            spark.sql(
-                f"SELECT COUNT(*) as count FROM {config.namespace}.{config.metadata_table}"
-            )
-            .collect()[0]
-            .count
-        )
+        actual_count = spark.sql(
+            f"SELECT COUNT(*) as count FROM {config.namespace}.{config.metadata_table}"
+        ).collect()[0]["count"]
 
         validation_passed = actual_count == expected_records
+
+        # FAIL THE PIPELINE IF VALIDATION FAILS
+        if not validation_passed:
+            error_msg = f"Metadata Validation Failed: expected {expected_records}, got {actual_count}"
+            logger.error(f"❌ {error_msg}")
+            raise Exception(error_msg)
 
         latest_load = (
             spark.sql(
@@ -363,20 +356,16 @@ def legal_docs_metadata_validation(
         unique_documents = (
             spark.sql(
                 f"SELECT COUNT(DISTINCT document_id) as count FROM {config.namespace}.{config.metadata_table}"
-            )
-            .collect()[0]
-            .count
-        )
+            ).collect()[0]
+        )["count"]
 
         logger.info(
-            f"📋 Metadata Validation: {actual_count}/{expected_records} ({'✅' if validation_passed else '❌'})"
+            f"📋 Metadata Validation: {actual_count}/{expected_records} (✅ PASSED)"
         )
 
         return MaterializeResult(
             metadata={
-                "validation_status": MetadataValue.text(
-                    "passed" if validation_passed else "failed"
-                ),
+                "validation_status": MetadataValue.text("passed"),
                 "expected_records": MetadataValue.int(expected_records),
                 "actual_records": MetadataValue.int(actual_count),
                 "unique_documents": MetadataValue.int(unique_documents),
@@ -387,6 +376,9 @@ def legal_docs_metadata_validation(
                 ),
             }
         )
+    except Exception as e:
+        logger.error(f"❌ Metadata validation failed: {e}")
+        raise
     finally:
         spark.stop()
 
@@ -406,11 +398,11 @@ def legal_pipeline_summary(
 
     # Get validation results from each validation asset
     content_validation = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("legal_docs_content_validation")
+        AssetKey("legal_docs_content_validation")
     ).dagster_event.event_specific_data.materialization.metadata
 
     metadata_validation = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("legal_docs_metadata_validation")
+        AssetKey("legal_docs_metadata_validation")
     ).dagster_event.event_specific_data.materialization.metadata
 
     # Extract validation statuses
@@ -421,6 +413,12 @@ def legal_pipeline_summary(
     content_documents = content_validation.get("unique_documents").value
     metadata_documents = metadata_validation.get("unique_documents").value
     data_consistency = content_documents == metadata_documents
+
+    # FAIL THE PIPELINE IF DATA CONSISTENCY CHECK FAILS
+    if not data_consistency:
+        error_msg = f"Data Consistency Check Failed: content has {content_documents} documents, metadata has {metadata_documents} documents"
+        logger.error(f"❌ {error_msg}")
+        raise Exception(error_msg)
 
     overall_passed = content_passed and metadata_passed and data_consistency
 
@@ -472,7 +470,7 @@ def legal_pipeline_summary(
     )
 
 
-# Update asset list - REMOVE the old legal_ingestion_summary
+# Update asset list
 legal_ingestion_assets = [
     legal_files_discovered,
     legal_docs_content,

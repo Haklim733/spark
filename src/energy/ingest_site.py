@@ -19,7 +19,7 @@ from src.utils.ingest import (
     check_table_exists,
     generate_job_id,
     insert_records,
-    list_files,
+    count_files,
     load_validation,
     read_files,
     safe_cast_columns,
@@ -54,22 +54,17 @@ def main(
 
         with HybridLogger(spark=spark, app_name=app_name, manage_spark=False) as logger:
 
-            print(f"🏢 Starting site data processing...")
-            print(f"📁 Source: s3://raw/site")
-            print(f"🎯 Target: energy.pv_site")
-            print(f"📋 Job ID: {job_id}")
-
             try:
                 print("📋 Loading site data files...")
-                files_df, file_count = list_files(
-                    spark, file_path_pattern, logger, limit
-                )
+                file_count = count_files(spark, file_path_pattern, logger, limit)
 
                 print(f"✅ Found {file_count} site records")
 
                 check_table_exists(spark, namespace, table_name, logger)
 
-                files_df = read_files(spark, files_df, "parquet", {}, logger)
+                files_df = read_files(
+                    spark, file_paths=file_path_pattern, logger=logger
+                )
 
                 processed_df = safe_cast_columns(
                     df=files_df,

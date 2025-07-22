@@ -1,11 +1,15 @@
-"""
-Dagster Definitions for Legal Documents Ingestion Pipeline
-"""
-
+# src/dagster/definitions.py
 from dagster import Definitions
-from src.dagster.legal.assets import legal_ingestion_assets
-from src.dagster.energy.assets import energy_ingestion_assets
+from .legal.definitions import legal_jobs, legal_assets, legal_schedules
+from .energy.definitions import energy_jobs, energy_assets, energy_schedules
 
+# Combine all assets, jobs, and schedules
+all_assets = legal_assets + energy_assets
+all_jobs = legal_jobs + energy_jobs
+all_schedules = legal_schedules + energy_schedules
 
-# Define the Dagster project
-defs = Definitions(assets=[*legal_ingestion_assets, *energy_ingestion_assets])
+defs = Definitions(
+    assets=all_assets,
+    jobs=all_jobs,
+    schedules=all_schedules,
+)

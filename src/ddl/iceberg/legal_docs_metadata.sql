@@ -40,7 +40,6 @@ TBLPROPERTIES (
     'write.metadata.compression-codec' = 'gzip',
     'write.metadata.metrics.default' = 'truncate(16)',
     'write.metadata.metrics.column.document_id' = 'full',
-    'write.metadata.metrics.column.batch_id' = 'full',
     'write.metadata.metrics.column.job_id' = 'full'
 )
 COMMENT 'Metadata table for legal documents containing document properties, processing information, and file tracking data'; 

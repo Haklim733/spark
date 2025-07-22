@@ -15,6 +15,7 @@ from dagster import (
     MaterializeResult,
     MetadataValue,
     get_dagster_logger,
+    AssetKey,
 )
 from pyspark.sql import SparkSession
 
@@ -28,9 +29,9 @@ class EnergyDataConfig(Config):
     """Configuration for energy data ingestion"""
 
     # File path patterns
-    pvdata_pattern: str = "s3a://raw/energy/pvdata/**/*.csv"
-    site_pattern: str = "s3a://raw/energy/site/**/*.csv"
-    system_pattern: str = "s3a://raw/energy/system/**/*.csv"
+    pvdata_pattern: str = "s3a://raw/pvdata/**/**/**/**/*.parquet"
+    site_pattern: str = "s3a://raw/site/*.parquet"
+    system_pattern: str = "s3a://raw/system/*.parquet"
 
     # Database configuration
     namespace: str = "energy"
@@ -65,7 +66,7 @@ def energy_site_files_discovered(
 
     try:
         site_files_df = spark.read.format("binaryFile").load(config.site_pattern)
-        site_count = site_files_df.count()
+        site_count = int(site_files_df.count())
 
         logger.info(f"🏗️ Discovered {site_count} site data files")
 
@@ -75,6 +76,9 @@ def energy_site_files_discovered(
                 "site_pattern": MetadataValue.text(config.site_pattern),
             }
         )
+    except Exception as e:
+        logger.error(f"❌ Site files discovery failed: {e}")
+        raise
     finally:
         spark.stop()
 
@@ -99,7 +103,7 @@ def energy_system_files_discovered(
 
     try:
         system_files_df = spark.read.format("binaryFile").load(config.system_pattern)
-        system_count = system_files_df.count()
+        system_count = int(system_files_df.count())
 
         logger.info(f"⚙️ Discovered {system_count} system data files")
 
@@ -109,6 +113,9 @@ def energy_system_files_discovered(
                 "system_pattern": MetadataValue.text(config.system_pattern),
             }
         )
+    except Exception as e:
+        logger.error(f"❌ System files discovery failed: {e}")
+        raise
     finally:
         spark.stop()
 
@@ -133,7 +140,7 @@ def energy_pvdata_files_discovered(
 
     try:
         pvdata_files_df = spark.read.format("binaryFile").load(config.pvdata_pattern)
-        pvdata_count = pvdata_files_df.count()
+        pvdata_count = int(pvdata_files_df.count())
 
         logger.info(f"☀️ Discovered {pvdata_count} PV data files")
 
@@ -143,6 +150,9 @@ def energy_pvdata_files_discovered(
                 "pvdata_pattern": MetadataValue.text(config.pvdata_pattern),
             }
         )
+    except Exception as e:
+        logger.error(f"❌ PV data files discovery failed: {e}")
+        raise
     finally:
         spark.stop()
 
@@ -151,7 +161,7 @@ def energy_pvdata_files_discovered(
     group_name="energy_ingestion",
     description="Process energy site data into energy.site table",
     compute_kind="spark",
-    deps=[energy_site_files_discovered],  # Only depends on site file discovery
+    deps=[energy_site_files_discovered],
 )
 def energy_site_data(
     context: AssetExecutionContext,
@@ -205,20 +215,14 @@ def energy_site_data(
 
     except Exception as e:
         logger.error(f"❌ Site data processing failed: {e}")
-        return MaterializeResult(
-            metadata={
-                "error": MetadataValue.text(str(e)),
-                "job_status": MetadataValue.text("failed"),
-                "execution_time_seconds": MetadataValue.float(time.time() - start_time),
-            }
-        )
+        raise  # This will fail the step and the pipeline
 
 
 @asset(
     group_name="energy_ingestion",
     description="Process energy system data into energy.system table",
     compute_kind="spark",
-    deps=[energy_system_files_discovered],  # Only depends on system file discovery
+    deps=[energy_system_files_discovered],
 )
 def energy_system_data(
     context: AssetExecutionContext,
@@ -272,20 +276,14 @@ def energy_system_data(
 
     except Exception as e:
         logger.error(f"❌ System data processing failed: {e}")
-        return MaterializeResult(
-            metadata={
-                "error": MetadataValue.text(str(e)),
-                "job_status": MetadataValue.text("failed"),
-                "execution_time_seconds": MetadataValue.float(time.time() - start_time),
-            }
-        )
+        raise  # This will fail the step and the pipeline
 
 
 @asset(
     group_name="energy_ingestion",
     description="Process energy PV data into energy.pvdata table",
     compute_kind="spark",
-    deps=[energy_pvdata_files_discovered],  # Only depends on PV file discovery
+    deps=[energy_pvdata_files_discovered],
 )
 def energy_pvdata(
     context: AssetExecutionContext,
@@ -339,13 +337,7 @@ def energy_pvdata(
 
     except Exception as e:
         logger.error(f"❌ PV data processing failed: {e}")
-        return MaterializeResult(
-            metadata={
-                "error": MetadataValue.text(str(e)),
-                "job_status": MetadataValue.text("failed"),
-                "execution_time_seconds": MetadataValue.float(time.time() - start_time),
-            }
-        )
+        raise  # This will fail the step and the pipeline
 
 
 @asset(
@@ -363,7 +355,7 @@ def energy_site_validation(
 
     # Get job metrics from site data asset
     site_metrics = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("energy_site_data")
+        AssetKey("energy_site_data")
     ).dagster_event.event_specific_data.materialization.metadata
 
     expected_records = site_metrics.get("records_inserted", MetadataValue.int(0)).value
@@ -380,12 +372,16 @@ def energy_site_validation(
         actual_count = (
             spark.sql(
                 f"SELECT COUNT(*) as count FROM {config.namespace}.{config.site_table}"
-            )
-            .collect()[0]
-            .count
-        )
+            ).collect()[0]
+        )["count"]
 
         validation_passed = actual_count == expected_records
+
+        # FAIL THE PIPELINE IF VALIDATION FAILS
+        if not validation_passed:
+            error_msg = f"Site Validation Failed: expected {expected_records}, got {actual_count}"
+            logger.error(f"❌ {error_msg}")
+            raise Exception(error_msg)
 
         latest_load = (
             spark.sql(
@@ -395,15 +391,11 @@ def energy_site_validation(
             .latest_load
         )
 
-        logger.info(
-            f"🏗️ Site Validation: {actual_count}/{expected_records} ({'✅' if validation_passed else '❌'})"
-        )
+        logger.info(f"🏗️ Site Validation: {actual_count}/{expected_records} (✅ PASSED)")
 
         return MaterializeResult(
             metadata={
-                "validation_status": MetadataValue.text(
-                    "passed" if validation_passed else "failed"
-                ),
+                "validation_status": MetadataValue.text("passed"),
                 "expected_records": MetadataValue.int(expected_records),
                 "actual_records": MetadataValue.int(actual_count),
                 "files_processed": MetadataValue.int(expected_files),
@@ -413,6 +405,9 @@ def energy_site_validation(
                 ),
             }
         )
+    except Exception as e:
+        logger.error(f"❌ Site validation failed: {e}")
+        raise
     finally:
         spark.stop()
 
@@ -432,7 +427,7 @@ def energy_system_validation(
 
     # Get job metrics from system data asset
     system_metrics = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("energy_system_data")
+        AssetKey("energy_system_data")
     ).dagster_event.event_specific_data.materialization.metadata
 
     expected_records = system_metrics.get(
@@ -451,12 +446,16 @@ def energy_system_validation(
         actual_count = (
             spark.sql(
                 f"SELECT COUNT(*) as count FROM {config.namespace}.{config.system_table}"
-            )
-            .collect()[0]
-            .count
-        )
+            ).collect()[0]
+        )["count"]
 
         validation_passed = actual_count == expected_records
+
+        # FAIL THE PIPELINE IF VALIDATION FAILS
+        if not validation_passed:
+            error_msg = f"System Validation Failed: expected {expected_records}, got {actual_count}"
+            logger.error(f"❌ {error_msg}")
+            raise Exception(error_msg)
 
         latest_load = (
             spark.sql(
@@ -467,14 +466,12 @@ def energy_system_validation(
         )
 
         logger.info(
-            f"⚙️ System Validation: {actual_count}/{expected_records} ({'✅' if validation_passed else '❌'})"
+            f"⚙️ System Validation: {actual_count}/{expected_records} (✅ PASSED)"
         )
 
         return MaterializeResult(
             metadata={
-                "validation_status": MetadataValue.text(
-                    "passed" if validation_passed else "failed"
-                ),
+                "validation_status": MetadataValue.text("passed"),
                 "expected_records": MetadataValue.int(expected_records),
                 "actual_records": MetadataValue.int(actual_count),
                 "files_processed": MetadataValue.int(expected_files),
@@ -484,6 +481,9 @@ def energy_system_validation(
                 ),
             }
         )
+    except Exception as e:
+        logger.error(f"❌ System validation failed: {e}")
+        raise
     finally:
         spark.stop()
 
@@ -503,7 +503,7 @@ def energy_pvdata_validation(
 
     # Get job metrics from pvdata asset
     pvdata_metrics = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("energy_pvdata")
+        AssetKey("energy_pvdata")
     ).dagster_event.event_specific_data.materialization.metadata
 
     expected_records = pvdata_metrics.get(
@@ -522,12 +522,16 @@ def energy_pvdata_validation(
         actual_count = (
             spark.sql(
                 f"SELECT COUNT(*) as count FROM {config.namespace}.{config.pvdata_table}"
-            )
-            .collect()[0]
-            .count
-        )
+            ).collect()[0]
+        )["count"]
 
         validation_passed = actual_count == expected_records
+
+        # FAIL THE PIPELINE IF VALIDATION FAILS
+        if not validation_passed:
+            error_msg = f"PV Data Validation Failed: expected {expected_records}, got {actual_count}"
+            logger.error(f"❌ {error_msg}")
+            raise Exception(error_msg)
 
         latest_load = (
             spark.sql(
@@ -538,14 +542,12 @@ def energy_pvdata_validation(
         )
 
         logger.info(
-            f"☀️ PV Data Validation: {actual_count}/{expected_records} ({'✅' if validation_passed else '❌'})"
+            f"☀️ PV Data Validation: {actual_count}/{expected_records} (✅ PASSED)"
         )
 
         return MaterializeResult(
             metadata={
-                "validation_status": MetadataValue.text(
-                    "passed" if validation_passed else "failed"
-                ),
+                "validation_status": MetadataValue.text("passed"),
                 "expected_records": MetadataValue.int(expected_records),
                 "actual_records": MetadataValue.int(actual_count),
                 "files_processed": MetadataValue.int(expected_files),
@@ -555,6 +557,9 @@ def energy_pvdata_validation(
                 ),
             }
         )
+    except Exception as e:
+        logger.error(f"❌ PV data validation failed: {e}")
+        raise
     finally:
         spark.stop()
 
@@ -574,35 +579,35 @@ def energy_pipeline_summary(
 
     # Get validation results from each validation asset
     site_validation = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("energy_site_validation")
+        AssetKey("energy_site_validation")
     ).dagster_event.event_specific_data.materialization.metadata
 
     system_validation = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("energy_system_validation")
+        AssetKey("energy_system_validation")
     ).dagster_event.event_specific_data.materialization.metadata
 
-    pvdata_validation = context.instance.get_latest_materialization_event(
-        context.asset_key_for_output("energy_pvdata_validation")
-    ).dagster_event.event_specific_data.materialization.metadata
+    # pvdata_validation = context.instance.get_latest_materialization_event(
+    #     AssetKey("energy_pvdata_validation")
+    # ).dagster_event.event_specific_data.materialization.metadata
 
     # Extract validation statuses
     site_passed = site_validation.get("validation_status").value == "passed"
     system_passed = system_validation.get("validation_status").value == "passed"
-    pvdata_passed = pvdata_validation.get("validation_status").value == "passed"
+    # pvdata_passed = pvdata_validation.get("validation_status").value == "passed"
 
-    overall_passed = site_passed and system_passed and pvdata_passed
+    # overall_passed = site_passed and system_passed and pvdata_passed
 
     # Extract totals
     total_records = (
         site_validation.get("actual_records").value
         + system_validation.get("actual_records").value
-        + pvdata_validation.get("actual_records").value
+        # + pvdata_validation.get("actual_records").value
     )
 
     total_files = (
         site_validation.get("files_processed").value
         + system_validation.get("files_processed").value
-        + pvdata_validation.get("files_processed").value
+        # + pvdata_validation.get("files_processed").value
     )
 
     logger.info(f"📊 Energy Pipeline Summary:")
@@ -634,12 +639,12 @@ def energy_pipeline_summary(
 energy_ingestion_assets = [
     energy_site_files_discovered,
     energy_system_files_discovered,
-    energy_pvdata_files_discovered,
+    # energy_pvdata_files_discovered,
     energy_site_data,
     energy_system_data,
-    energy_pvdata,
+    # energy_pvdata,
     energy_site_validation,
     energy_system_validation,
-    energy_pvdata_validation,
+    # energy_pvdata_validation,
     energy_pipeline_summary,
 ]

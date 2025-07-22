@@ -254,9 +254,6 @@ services:
       /init_minio.sh;
       tail -f /dev/null"
     restart: unless-stopped
-  # This service runs dagster-webserver, which loads your user code from the user code container.
-  # Since our instance uses the QueuedRunCoordinator, any runs submitted from the webserver will be put on
-  # a queue and later dequeued and launched by dagster-daemon.
   dagster-webserver:
     build:
       context: .
@@ -282,8 +279,6 @@ services:
       postgres:
         condition: service_healthy
 
-  # This service runs the dagster-daemon process, which is responsible for taking runs
-  # off of the queue and launching them, as well as creating runs from schedules or sensors.
   dagster-daemon:
     build:
       context: .

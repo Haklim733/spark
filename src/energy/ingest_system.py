@@ -19,8 +19,7 @@ from src.utils.ingest import (
     check_table_exists,
     generate_job_id,
     insert_records,
-    list_files,
-    load_validation,
+    count_files,
     read_files,
     safe_cast_columns,
 )
@@ -60,15 +59,14 @@ def main(
 
             try:
                 print("📋 Loading site data files...")
-                target_path_pattern = f"s3a://raw/system/*.parquet"
-                files_df, file_count = list_files(
-                    spark, target_path_pattern, logger, limit
-                )
+                file_count = count_files(spark, file_path_pattern, logger, limit)
 
                 print(f"✅ Found {file_count} system records")
 
                 check_table_exists(spark, namespace, table_name, logger)
-                files_df = read_files(spark, files_df, "parquet", {}, logger)
+                files_df = read_files(
+                    spark, file_paths=file_path_pattern, logger=logger
+                )
 
                 processed_df = safe_cast_columns(
                     df=files_df,
@@ -121,7 +119,7 @@ def main(
                     OperationStatus.FAILURE.value,
                     {
                         "error_code": ErrorCode.FILE_NOT_FOUND.value,
-                        "source_path": target_path_pattern,
+                        "source_path": file_path_pattern,
                     },
                 )
                 raise
@@ -155,4 +153,8 @@ def main(
 
 
 if __name__ == "__main__":
-    main(namespace="energy", table_name="pv_system")
+    main(
+        namespace="energy",
+        table_name="pv_system",
+        file_path_pattern="s3a://raw/system/*.parquet",
+    )

@@ -8,7 +8,6 @@ from src.utils.session import create_spark_session, SparkVersion
 from src.utils.ddl import DDLLoader
 from src.legal.ingest_docs import main as docs_main
 from src.legal.ingest_docs_metadata import main as docs_metadata_main
-from src.utils.ingest import list_files
 
 
 @pytest.fixture(scope="session")

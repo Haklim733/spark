@@ -15,11 +15,22 @@ from dagster import (
     MetadataValue,
     get_dagster_logger,
     AssetKey,
+    Output,
 )
 
-from src.legal.ingest_docs import main as content_main
-from src.legal.ingest_docs_metadata import main as metadata_main
+from src.legal.ingest_docs_content import process_content_files
+from src.legal.ingest_docs_metadata import process_metadata_files
 from src.utils.session import create_spark_session, SparkVersion
+from src.utils.ingest import (
+    count_files,
+    load_validation,
+    check_table_exists,
+    insert_records,
+    calculate_job_metrics,
+    InsertMode,
+    read_files,
+)
+from src.utils.logger import Logger, generate_job_id
 
 
 class LegalDocsConfig(Config):
@@ -43,342 +54,373 @@ class LegalDocsConfig(Config):
 
 @asset(
     group_name="legal_ingestion",
-    description="Discover and list legal document files for processing",
+    description="Discover and list legal document content files for processing",
     compute_kind="spark",
 )
-def legal_files_discovered(
+def legal_files_content(
     context: AssetExecutionContext,
     config: LegalDocsConfig,
 ) -> MaterializeResult:
-    """
-    Discover legal document files (both content and metadata) available for processing
-    """
+
     logger = get_dagster_logger()
-
-    # Create Spark session for file discovery
-    spark = create_spark_session(
-        spark_version=SparkVersion.SPARK_CONNECT_3_5,
-        app_name=f"{config.app_name_prefix}_discovery",
-        catalog="iceberg",
-    )
-
+    start_time = time.time()
     try:
-        # List content files
-        content_files_df = spark.read.format("binaryFile").load(config.content_pattern)
-        content_count = int(content_files_df.count())
 
-        # List metadata files
-        metadata_files_df = spark.read.format("binaryFile").load(
-            config.metadata_pattern
+        spark = create_spark_session(
+            spark_version=SparkVersion.SPARK_CONNECT_3_5,
+            app_name=f"{config.app_name_prefix}_content_discovery",
+            catalog="iceberg",
         )
-        metadata_count = int(metadata_files_df.count())
+        job_id = generate_job_id("legal_docs_content")
+        with Logger(
+            spark=spark,
+            app_name="legal_docs_content",
+            job_id=job_id,
+        ) as pylogger:
 
-        total_files = int(content_count + metadata_count)
-
-        logger.info(
-            f"📁 Discovered {content_count} content files and {metadata_count} metadata files"
-        )
-
+            content_count = count_files(
+                spark,
+                config.content_pattern,
+                logger=pylogger,
+                limit=None,
+            )
+            execution_time = time.time() - start_time
+            logger.info(
+                f"✅ Discovered {content_count} content files in {execution_time:.2f}s"
+            )
         return MaterializeResult(
             metadata={
                 "content_files_count": MetadataValue.int(content_count),
-                "metadata_files_count": MetadataValue.int(metadata_count),
-                "total_files_count": MetadataValue.int(total_files),
                 "content_pattern": MetadataValue.text(config.content_pattern),
-                "metadata_pattern": MetadataValue.text(config.metadata_pattern),
+                "execution_time_seconds": MetadataValue.float(execution_time),
+                "job_id": job_id,
             }
         )
-    except Exception as e:
-        logger.error(f"❌ Legal files discovery failed: {e}")
-        raise
-
     finally:
         spark.stop()
 
 
 @asset(
     group_name="legal_ingestion",
-    description="Process legal document content files into legal.docs table",
+    description="Process legal document content files into DataFrame",
     compute_kind="spark",
-    deps=[legal_files_discovered],
+    deps=[legal_files_content],
 )
-def legal_docs_content(
+def legal_docs_content_processed(
     context: AssetExecutionContext,
     config: LegalDocsConfig,
-) -> MaterializeResult:
-    """
-    Process legal document content files and insert into legal.docs table
-    """
+    legal_files_content,
+) -> Output:
+
     logger = get_dagster_logger()
-
-    start_time = time.time()
-
+    job_id = legal_files_content.metadata["job_id"]
+    extraction_rules = {
+        "document_type": r"s3a:\/\/raw\/docs\/legal\/[^\/]+\/([^\/]+)\/",
+        "document_id": r"\/([^\/]+?)(?:\.[^.]*)?$",
+        "year": r"s3a:\/\/raw\/docs\/legal\/(\d{4})\d{4}\/",
+        "month": r"s3a:\/\/raw\/docs\/legal\/\d{4}(\d{2})\d{2}\/",
+        "day": r"s3a:\/\/raw\/docs\/legal\/\d{6}(\d{2})\/",
+    }
     try:
-        logger.info(f"📄 Starting legal documents content processing...")
-
-        job_metrics = content_main(
-            namespace=config.namespace,
-            table_name=config.content_table,
-            file_path_pattern=config.content_pattern,
-            limit=config.limit,
-            spark_session=None,  # Let the function create its own session
+        spark = create_spark_session(
+            spark_version=SparkVersion.SPARK_CONNECT_3_5,
+            app_name=f"{config.app_name_prefix}_content_processing",
+            catalog="iceberg",
         )
-
-        execution_time = time.time() - start_time
-
-        logger.info(
-            f"✅ Content processing completed: {job_metrics.get('records_inserted', 0)} records"
-        )
-
-        return MaterializeResult(
-            metadata={
-                "records_inserted": MetadataValue.int(
-                    job_metrics.get("records_inserted", 0)
-                ),
-                "job_status": MetadataValue.text(
-                    job_metrics.get("job_status", "unknown")
-                ),
-                "execution_time_seconds": MetadataValue.float(execution_time),
-                "target_table": MetadataValue.text(
-                    f"{config.namespace}.{config.content_table}"
-                ),
-                "successful_inserts": MetadataValue.int(
-                    job_metrics.get("successful_inserts", 0)
-                ),
-                "failed_inserts": MetadataValue.int(
-                    job_metrics.get("failed_inserts", 0)
-                ),
-            }
-        )
-
-    except Exception as e:
-        logger.error(f"❌ Content processing failed: {e}")
-        raise  # This will fail the step and the pipeline
+        with Logger(
+            spark=spark, app_name="legal_docs_content", job_id=job_id
+        ) as pylogger:
+            content_df = read_files(
+                spark=spark,
+                file_paths=config.content_pattern,
+                mode="text",
+                extraction_rules=extraction_rules,
+                logger=pylogger,
+            )
+            processed_df = process_content_files(content_df, job_id, pylogger)
+            record_count = processed_df.count()
+            logger.info(f"✅ Processed {record_count} content records")
+            # Optionally, persist DataFrame to disk and return path if too large for memory
+            return Output(
+                processed_df,
+                metadata={"records_processed": record_count, "job_id": job_id},
+            )
+    finally:
+        spark.stop()
 
 
 @asset(
     group_name="legal_ingestion",
-    description="Process legal document metadata files into legal.docs_metadata table",
+    description="Insert processed legal document content into Iceberg",
     compute_kind="spark",
-    deps=[legal_files_discovered],
+    deps=[legal_docs_content_processed],
 )
-def legal_docs_metadata(
+def legal_docs_content_inserted(
     context: AssetExecutionContext,
     config: LegalDocsConfig,
+    legal_docs_content_processed,
 ) -> MaterializeResult:
-    """
-    Process legal document metadata files and insert into legal.docs_metadata table
-    """
+
     logger = get_dagster_logger()
-
-    start_time = time.time()
-
+    job_id = legal_docs_content_processed.metadata["job_id"]
     try:
-        logger.info(f"📋 Starting legal documents metadata processing...")
-
-        # Run metadata ingestion
-        job_metrics = metadata_main(
-            namespace=config.namespace,
-            table_name=config.metadata_table,
-            file_path_pattern=config.metadata_pattern,
-            limit=config.limit,
-            spark_session=None,  # Let the function create its own session
+        spark = create_spark_session(
+            spark_version=SparkVersion.SPARK_CONNECT_3_5,
+            app_name=f"{config.app_name_prefix}_content_insert",
+            catalog="iceberg",
         )
-
-        execution_time = time.time() - start_time
-
-        logger.info(
-            f"✅ Metadata processing completed: {job_metrics.get('records_inserted', 0)} records"
-        )
-
-        return MaterializeResult(
-            metadata={
-                "records_inserted": MetadataValue.int(
-                    job_metrics.get("records_inserted", 0)
+        with Logger(
+            spark=spark, app_name="legal_docs_content", job_id=job_id
+        ) as pylogger:
+            check_table_exists(spark, config.namespace, config.content_table, pylogger)
+            insert_results = insert_records(
+                namespace=config.namespace,
+                table_name=config.content_table,
+                data=legal_docs_content_processed.value,
+                logger=pylogger,
+                mode=InsertMode.OVERWRITE,
+            )
+            job_metrics = calculate_job_metrics(
+                insert_results=insert_results,
+                job_start_time=time.time(),
+                logger=pylogger,
+                files_count=legal_docs_content_processed.metadata.get(
+                    "records_processed", 0
                 ),
-                "job_status": MetadataValue.text(
-                    job_metrics.get("job_status", "unknown")
+                records_count=legal_docs_content_processed.metadata.get(
+                    "records_processed", 0
                 ),
-                "execution_time_seconds": MetadataValue.float(execution_time),
-                "target_table": MetadataValue.text(
-                    f"{config.namespace}.{config.metadata_table}"
-                ),
-                "successful_inserts": MetadataValue.int(
-                    job_metrics.get("successful_inserts", 0)
-                ),
-                "failed_inserts": MetadataValue.int(
-                    job_metrics.get("failed_inserts", 0)
-                ),
-            }
-        )
-
-    except Exception as e:
-        logger.error(f"❌ Metadata processing failed: {e}")
-        raise  # This will fail the step and the pipeline
+            )
+            logger.info(
+                f"✅ Inserted {job_metrics['records_inserted']} records into {config.content_table}"
+            )
+            return MaterializeResult(metadata=job_metrics)
+    finally:
+        spark.stop()
 
 
 @asset(
     group_name="legal_ingestion",
-    description="Validate legal documents content ingestion results",
+    description="Validate legal document content ingestion",
     compute_kind="spark",
-    deps=[legal_docs_content],
+    deps=[legal_docs_content_inserted],
 )
 def legal_docs_content_validation(
     context: AssetExecutionContext,
     config: LegalDocsConfig,
+    legal_docs_content_inserted,
 ) -> MaterializeResult:
-    """Validate content data ingestion results"""
     logger = get_dagster_logger()
-
-    # Get job metrics from content data asset
-    content_metrics = context.instance.get_latest_materialization_event(
-        AssetKey("legal_docs_content")
-    ).dagster_event.event_specific_data.materialization.metadata
-
-    expected_records = content_metrics.get(
-        "records_inserted", MetadataValue.int(0)
-    ).value
-    expected_files = content_metrics.get("files_discovered", MetadataValue.int(0)).value
-
-    # Create Spark session for validation
-    spark = create_spark_session(
-        spark_version=SparkVersion.SPARK_CONNECT_3_5,
-        app_name=f"{config.app_name_prefix}_content_validation",
-        catalog="iceberg",
-    )
-
+    job_id = legal_docs_content_inserted.metadata["job_id"]
+    expected_count = legal_docs_content_inserted.metadata.get("records_inserted", 0)
     try:
-        actual_count = (
-            spark.sql(
-                f"SELECT COUNT(*) as count FROM {config.namespace}.{config.content_table}"
-            ).collect()[0]
-        )["count"]
-
-        validation_passed = actual_count == expected_records
-
-        # FAIL THE PIPELINE IF VALIDATION FAILS
-        if not validation_passed:
-            error_msg = f"Content Validation Failed: expected {expected_records}, got {actual_count}"
-            logger.error(f"❌ {error_msg}")
-            raise Exception(error_msg)
-
-        latest_load = (
-            spark.sql(
-                f"SELECT MAX(loaded_at) as latest_load FROM {config.namespace}.{config.content_table}"
+        spark = create_spark_session(
+            spark_version=SparkVersion.SPARK_CONNECT_3_5,
+            app_name=f"{config.app_name_prefix}_content_validation",
+            catalog="iceberg",
+        )
+        with Logger(
+            spark=spark, app_name="legal_docs_content", job_id=job_id
+        ) as pylogger:
+            valid = load_validation(
+                spark,
+                config.namespace,
+                config.content_table,
+                expected_count,
+                pylogger,
             )
-            .collect()[0]
-            .latest_load
-        )
-
-        # Get unique document count for data consistency check
-        unique_documents = spark.sql(
-            f"SELECT COUNT(DISTINCT document_id) as count FROM {config.namespace}.{config.content_table}"
-        ).collect()[0]["count"]
-
-        logger.info(
-            f"📄 Content Validation: {actual_count}/{expected_records} (✅ PASSED)"
-        )
-
-        return MaterializeResult(
-            metadata={
-                "validation_status": MetadataValue.text("passed"),
-                "expected_records": MetadataValue.int(expected_records),
-                "actual_records": MetadataValue.int(actual_count),
-                "unique_documents": MetadataValue.int(unique_documents),
-                "files_processed": MetadataValue.int(expected_files),
-                "latest_load": MetadataValue.text(str(latest_load)),
-                "table_name": MetadataValue.text(
-                    f"{config.namespace}.{config.content_table}"
-                ),
-            }
-        )
-    except Exception as e:
-        logger.error(f"❌ Content validation failed: {e}")
-        raise
+            logger.info(f"✅ Validation status: {'passed' if valid else 'failed'}")
+            return MaterializeResult(
+                metadata={
+                    "validation_status": MetadataValue.text(
+                        "passed" if valid else "failed"
+                    ),
+                    "expected_records": MetadataValue.int(expected_count),
+                }
+            )
     finally:
         spark.stop()
 
 
 @asset(
     group_name="legal_ingestion",
-    description="Validate legal documents metadata ingestion results",
+    description="Discover and list legal document metadata files for processing",
     compute_kind="spark",
-    deps=[legal_docs_metadata],
+)
+def legal_files_metadata(
+    context: AssetExecutionContext,
+    config: LegalDocsConfig,
+) -> MaterializeResult:
+    logger = get_dagster_logger()
+    start_time = time.time()
+    spark = create_spark_session(
+        spark_version=SparkVersion.SPARK_CONNECT_3_5,
+        app_name=f"{config.app_name_prefix}_metadata_discovery",
+        catalog="iceberg",
+    )
+    try:
+        job_id = generate_job_id("legal_docs_metadata")
+        with Logger(
+            spark=spark, app_name="legal_docs_metadata", job_id=job_id
+        ) as pylogger:
+            metadata_count = count_files(
+                spark,
+                config.metadata_pattern,
+                logger=pylogger,
+                limit=None,
+            )
+            execution_time = time.time() - start_time
+            logger.info(
+                f"✅ Discovered {metadata_count} metadata files in {execution_time:.2f}s"
+            )
+            return MaterializeResult(
+                metadata={
+                    "metadata_files_count": MetadataValue.int(metadata_count),
+                    "metadata_pattern": MetadataValue.text(config.metadata_pattern),
+                    "execution_time_seconds": MetadataValue.float(execution_time),
+                    "job_id": job_id,
+                }
+            )
+    finally:
+        spark.stop()
+
+
+@asset(
+    group_name="legal_ingestion",
+    description="Process legal document metadata files into DataFrame",
+    compute_kind="spark",
+    deps=[legal_files_metadata],
+)
+def legal_docs_metadata_processed(
+    context: AssetExecutionContext,
+    config: LegalDocsConfig,
+    legal_files_metadata,
+) -> Output:
+    logger = get_dagster_logger()
+    job_id = legal_files_metadata.metadata["job_id"]
+    extraction_rules = {
+        "document_type": r"s3a:\/\/raw\/docs\/legal\/[^\/]+\/([^\/]+)\/",
+        "document_id": r"\/([^\/]+?)(?:\.[^.]*)?$",
+        "year": r"s3a:\/\/raw\/docs\/legal\/(\d{4})\d{4}\/",
+        "month": r"s3a:\/\/raw\/docs\/legal\/\d{4}(\d{2})\d{2}\/",
+        "day": r"s3a:\/\/raw\/docs\/legal\/\d{6}(\d{2})\/",
+    }
+    try:
+        spark = create_spark_session(
+            spark_version=SparkVersion.SPARK_CONNECT_3_5,
+            app_name=f"{config.app_name_prefix}_metadata_processing",
+            catalog="iceberg",
+        )
+        with Logger(
+            spark=spark, app_name="legal_docs_metadata", job_id=job_id
+        ) as pylogger:
+            metadata_df = read_files(
+                spark=spark,
+                file_paths=config.metadata_pattern,
+                mode="text",
+                extraction_rules=extraction_rules,
+                logger=pylogger,
+            )
+            processed_df = process_metadata_files(metadata_df, job_id, pylogger)
+            record_count = processed_df.count()
+            logger.info(f"✅ Processed {record_count} metadata records")
+            return Output(
+                processed_df,
+                metadata={"records_processed": record_count, "job_id": job_id},
+            )
+    finally:
+        spark.stop()
+
+
+@asset(
+    group_name="legal_ingestion",
+    description="Insert processed legal document metadata into Iceberg",
+    compute_kind="spark",
+    deps=[legal_docs_metadata_processed],
+)
+def legal_docs_metadata_inserted(
+    context: AssetExecutionContext,
+    config: LegalDocsConfig,
+    legal_docs_metadata_processed,
+) -> MaterializeResult:
+    logger = get_dagster_logger()
+    job_id = legal_docs_metadata_processed.metadata["job_id"]
+    try:
+        spark = create_spark_session(
+            spark_version=SparkVersion.SPARK_CONNECT_3_5,
+            app_name=f"{config.app_name_prefix}_metadata_insert",
+            catalog="iceberg",
+        )
+        with Logger(
+            spark=spark, app_name="legal_docs_metadata", job_id=job_id
+        ) as pylogger:
+            check_table_exists(spark, config.namespace, config.metadata_table, pylogger)
+            insert_results = insert_records(
+                namespace=config.namespace,
+                table_name=config.metadata_table,
+                data=legal_docs_metadata_processed.value,
+                logger=pylogger,
+                mode=InsertMode.OVERWRITE,
+            )
+            job_metrics = calculate_job_metrics(
+                insert_results=insert_results,
+                job_start_time=time.time(),
+                logger=pylogger,
+                files_count=legal_docs_metadata_processed.metadata.get(
+                    "records_processed", 0
+                ),
+                records_count=legal_docs_metadata_processed.metadata.get(
+                    "records_processed", 0
+                ),
+            )
+            logger.info(
+                f"✅ Inserted {job_metrics['records_inserted']} records into {config.metadata_table}"
+            )
+            return MaterializeResult(metadata={**job_metrics, "job_id": job_id})
+    finally:
+        spark.stop()
+
+
+@asset(
+    group_name="legal_ingestion",
+    description="Validate legal document metadata ingestion",
+    compute_kind="spark",
+    deps=[legal_docs_metadata_inserted],
 )
 def legal_docs_metadata_validation(
     context: AssetExecutionContext,
     config: LegalDocsConfig,
+    legal_docs_metadata_inserted,
 ) -> MaterializeResult:
-    """Validate metadata ingestion results"""
     logger = get_dagster_logger()
-
-    # Get job metrics from metadata asset
-    metadata_metrics = context.instance.get_latest_materialization_event(
-        AssetKey("legal_docs_metadata")
-    ).dagster_event.event_specific_data.materialization.metadata
-
-    expected_records = metadata_metrics.get(
-        "records_inserted", MetadataValue.int(0)
-    ).value
-    expected_files = metadata_metrics.get(
-        "files_discovered", MetadataValue.int(0)
-    ).value
-
-    # Create Spark session for validation
-    spark = create_spark_session(
-        spark_version=SparkVersion.SPARK_CONNECT_3_5,
-        app_name=f"{config.app_name_prefix}_metadata_validation",
-        catalog="iceberg",
-    )
-
+    job_id = legal_docs_metadata_inserted.metadata["job_id"]
+    expected_count = legal_docs_metadata_inserted.metadata.get("records_inserted", 0)
     try:
-        actual_count = spark.sql(
-            f"SELECT COUNT(*) as count FROM {config.namespace}.{config.metadata_table}"
-        ).collect()[0]["count"]
-
-        validation_passed = actual_count == expected_records
-
-        # FAIL THE PIPELINE IF VALIDATION FAILS
-        if not validation_passed:
-            error_msg = f"Metadata Validation Failed: expected {expected_records}, got {actual_count}"
-            logger.error(f"❌ {error_msg}")
-            raise Exception(error_msg)
-
-        latest_load = (
-            spark.sql(
-                f"SELECT MAX(loaded_at) as latest_load FROM {config.namespace}.{config.metadata_table}"
+        spark = create_spark_session(
+            spark_version=SparkVersion.SPARK_CONNECT_3_5,
+            app_name=f"{config.app_name_prefix}_metadata_validation",
+            catalog="iceberg",
+        )
+        with Logger(
+            spark=spark, app_name="legal_docs_metadata", job_id=job_id
+        ) as pylogger:
+            valid = load_validation(
+                spark,
+                config.namespace,
+                config.metadata_table,
+                expected_count,
+                pylogger,
             )
-            .collect()[0]
-            .latest_load
-        )
-
-        # Get unique document count for data consistency check
-        unique_documents = (
-            spark.sql(
-                f"SELECT COUNT(DISTINCT document_id) as count FROM {config.namespace}.{config.metadata_table}"
-            ).collect()[0]
-        )["count"]
-
-        logger.info(
-            f"📋 Metadata Validation: {actual_count}/{expected_records} (✅ PASSED)"
-        )
-
-        return MaterializeResult(
-            metadata={
-                "validation_status": MetadataValue.text("passed"),
-                "expected_records": MetadataValue.int(expected_records),
-                "actual_records": MetadataValue.int(actual_count),
-                "unique_documents": MetadataValue.int(unique_documents),
-                "files_processed": MetadataValue.int(expected_files),
-                "latest_load": MetadataValue.text(str(latest_load)),
-                "table_name": MetadataValue.text(
-                    f"{config.namespace}.{config.metadata_table}"
-                ),
-            }
-        )
-    except Exception as e:
-        logger.error(f"❌ Metadata validation failed: {e}")
-        raise
+            logger.info(f"✅ Validation status: {'passed' if valid else 'failed'}")
+            return MaterializeResult(
+                metadata={
+                    "validation_status": MetadataValue.text(
+                        "passed" if valid else "failed"
+                    ),
+                    "expected_records": MetadataValue.int(expected_count),
+                    "job_id": job_id,
+                }
+            )
     finally:
         spark.stop()
 
@@ -395,87 +437,131 @@ def legal_pipeline_summary(
 ) -> MaterializeResult:
     """Final pipeline summary with cross-table data consistency validation"""
     logger = get_dagster_logger()
+    start_time = time.time()
 
-    # Get validation results from each validation asset
-    content_validation = context.instance.get_latest_materialization_event(
-        AssetKey("legal_docs_content_validation")
-    ).dagster_event.event_specific_data.materialization.metadata
+    try:
+        logger.info(f"📊 Generating legal pipeline summary...")
 
-    metadata_validation = context.instance.get_latest_materialization_event(
-        AssetKey("legal_docs_metadata_validation")
-    ).dagster_event.event_specific_data.materialization.metadata
+        # Get validation results from each validation asset
+        content_event = context.instance.get_latest_materialization_event(
+            AssetKey("legal_docs_content_validation")
+        )
+        metadata_event = context.instance.get_latest_materialization_event(
+            AssetKey("legal_docs_metadata_validation")
+        )
 
-    # Extract validation statuses
-    content_passed = content_validation.get("validation_status").value == "passed"
-    metadata_passed = metadata_validation.get("validation_status").value == "passed"
+        if not content_event or not metadata_event:
+            raise Exception("Missing validation events for pipeline summary")
 
-    # Extract document counts for consistency check
-    content_documents = content_validation.get("unique_documents").value
-    metadata_documents = metadata_validation.get("unique_documents").value
-    data_consistency = content_documents == metadata_documents
+        content_validation = (
+            content_event.dagster_event.event_specific_data.materialization.metadata
+        )
+        metadata_validation = (
+            metadata_event.dagster_event.event_specific_data.materialization.metadata
+        )
 
-    # FAIL THE PIPELINE IF DATA CONSISTENCY CHECK FAILS
-    if not data_consistency:
-        error_msg = f"Data Consistency Check Failed: content has {content_documents} documents, metadata has {metadata_documents} documents"
-        logger.error(f"❌ {error_msg}")
-        raise Exception(error_msg)
+        # Extract validation statuses
+        content_passed = (
+            content_validation.get(
+                "validation_status", MetadataValue.text("failed")
+            ).value
+            == "passed"
+        )
+        metadata_passed = (
+            metadata_validation.get(
+                "validation_status", MetadataValue.text("failed")
+            ).value
+            == "passed"
+        )
 
-    overall_passed = content_passed and metadata_passed and data_consistency
+        # Extract document counts for consistency check
+        content_documents = content_validation.get(
+            "unique_documents", MetadataValue.int(0)
+        ).value
+        metadata_documents = metadata_validation.get(
+            "unique_documents", MetadataValue.int(0)
+        ).value
+        data_consistency = content_documents == metadata_documents
 
-    # Extract totals
-    total_records = (
-        content_validation.get("actual_records").value
-        + metadata_validation.get("actual_records").value
-    )
+        # Overall pipeline health
+        overall_passed = content_passed and metadata_passed and data_consistency
 
-    total_files = (
-        content_validation.get("files_processed").value
-        + metadata_validation.get("files_processed").value
-    )
+        # Extract totals
+        total_records = (
+            content_validation.get("actual_records", MetadataValue.int(0)).value
+            + metadata_validation.get("actual_records", MetadataValue.int(0)).value
+        )
 
-    # Determine consistency status
-    consistency_status = "consistent" if data_consistency else "inconsistent"
-    pipeline_health = "healthy" if overall_passed else "unhealthy"
+        # Determine status
+        consistency_status = "consistent" if data_consistency else "inconsistent"
+        pipeline_health = "healthy" if overall_passed else "unhealthy"
+        pipeline_status = "passed" if overall_passed else "failed"
 
-    logger.info(f"📊 Legal Pipeline Summary:")
-    logger.info(f"   Content: {'✅' if content_passed else '❌'}")
-    logger.info(f"   Metadata: {'✅' if metadata_passed else '❌'}")
-    logger.info(
-        f"   Data Consistency: {'✅' if data_consistency else '❌'} ({content_documents} vs {metadata_documents} documents)"
-    )
-    logger.info(f"   Overall: {'✅ PASSED' if overall_passed else '❌ FAILED'}")
-    logger.info(f"   Total Records: {total_records:,}")
-    logger.info(f"   Total Files: {total_files}")
+        execution_time = time.time() - start_time
 
-    return MaterializeResult(
-        metadata={
-            "pipeline_status": MetadataValue.text(
-                "passed" if overall_passed else "failed"
-            ),
-            "content_validation": MetadataValue.bool(content_passed),
-            "metadata_validation": MetadataValue.bool(metadata_passed),
-            "data_consistency": MetadataValue.text(consistency_status),
-            "content_documents": MetadataValue.int(content_documents),
-            "metadata_documents": MetadataValue.int(metadata_documents),
-            "total_records": MetadataValue.int(total_records),
-            "total_files": MetadataValue.int(total_files),
-            "pipeline_health": MetadataValue.text(pipeline_health),
-            "content_table": MetadataValue.text(
-                f"{config.namespace}.{config.content_table}"
-            ),
-            "metadata_table": MetadataValue.text(
-                f"{config.namespace}.{config.metadata_table}"
-            ),
-        }
-    )
+        # Log summary
+        logger.info(f"📊 Legal Pipeline Summary:")
+        logger.info(f"   Content validation: {'✅' if content_passed else '❌'}")
+        logger.info(f"   Metadata validation: {'✅' if metadata_passed else '❌'}")
+        logger.info(
+            f"   Data consistency: {'✅' if data_consistency else '❌'} ({content_documents} vs {metadata_documents} documents)"
+        )
+        logger.info(
+            f"   Overall status: {'✅ PASSED' if overall_passed else '❌ FAILED'}"
+        )
+        logger.info(f"   Total records: {total_records:,}")
+
+        # Fail pipeline if there are issues
+        if not overall_passed:
+            issues = []
+            if not content_passed:
+                issues.append("content validation failed")
+            if not metadata_passed:
+                issues.append("metadata validation failed")
+            if not data_consistency:
+                issues.append(
+                    f"data inconsistency: {content_documents} content docs vs {metadata_documents} metadata docs"
+                )
+
+            error_msg = f"Legal pipeline failed: {', '.join(issues)}"
+            logger.error(f"❌ {error_msg}")
+            raise Exception(error_msg)
+
+        return MaterializeResult(
+            metadata={
+                "pipeline_status": MetadataValue.text(pipeline_status),
+                "pipeline_health": MetadataValue.text(pipeline_health),
+                "content_validation": MetadataValue.bool(content_passed),
+                "metadata_validation": MetadataValue.bool(metadata_passed),
+                "data_consistency": MetadataValue.text(consistency_status),
+                "content_documents": MetadataValue.int(content_documents),
+                "metadata_documents": MetadataValue.int(metadata_documents),
+                "total_records": MetadataValue.int(total_records),
+                "execution_time_seconds": MetadataValue.float(execution_time),
+                "content_table": MetadataValue.text(
+                    f"{config.namespace}.{config.content_table}"
+                ),
+                "metadata_table": MetadataValue.text(
+                    f"{config.namespace}.{config.metadata_table}"
+                ),
+                "job_id": generate_job_id("legal_pipeline_summary"),
+            }
+        )
+
+    except Exception as e:
+        logger.error(f"❌ Pipeline summary failed: {e}")
+        raise
 
 
-# Update asset list
+# Export assets
 legal_ingestion_assets = [
-    legal_files_discovered,
-    legal_docs_content,
-    legal_docs_metadata,
+    legal_files_content,
+    legal_docs_content_processed,
+    legal_docs_content_inserted,
     legal_docs_content_validation,
+    legal_files_metadata,
+    legal_docs_metadata_processed,
+    legal_docs_metadata_inserted,
     legal_docs_metadata_validation,
     legal_pipeline_summary,
 ]

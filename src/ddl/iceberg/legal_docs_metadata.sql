@@ -18,29 +18,27 @@ CREATE OR REPLACE TABLE legal.docs_metadata (
     
     -- File tracking
     metadata_file_path STRING COMMENT 'S3 path to the original metadata file',
+    source_date STRING COMMENT 'Date of the original metadata file',
     
     -- Processing metadata
     job_id STRING COMMENT 'Job identifier that processed this document',
     generated_at TIMESTAMP COMMENT 'Timestamp when metadata was generated',
     
     -- Audit fields
+    partition_id STRING COMMENT 'Partition identifier',
     loaded_at TIMESTAMP COMMENT 'Record loaded timestamp',
-    updated_at TIMESTAMP COMMENT 'Record last update timestamp',
-    
-    -- Distributed processing metadata (for debugging/lineage)
-    spark_partition_id INTEGER COMMENT 'Spark partition that processed this record',
-    task_execution_id BIGINT COMMENT 'Unique task execution identifier for distributed debugging'
+    updated_at TIMESTAMP COMMENT 'Record last update timestamp'
+
 )
 USING ICEBERG
-PARTITIONED BY (document_type, source)
+PARTITIONED BY source_date, partition_id
 TBLPROPERTIES (
     'write.format.default' = 'parquet',
     'write.parquet.compression-codec' = 'snappy',
+    'branch.enabled' = 'true',
+    "write.wap.enabled" = 'true',
     'write.target-file-size-bytes' = '134217728',
-    'write.metadata.compression-codec' = 'gzip',
-    'write.metadata.metrics.default' = 'truncate(16)',
-    'write.metadata.metrics.column.document_id' = 'full',
-    'write.metadata.metrics.column.job_id' = 'full'
+    'write.metadata.metrics.default' = 'truncate(16)'
 )
 COMMENT 'Metadata table for legal documents containing document properties, processing information, and file tracking data'; 
 

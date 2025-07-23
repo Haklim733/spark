@@ -15,6 +15,7 @@ RAW_BUCKET="raw"           # Incoming data (landing zone)
 LOGS_BUCKET="logs"         # Application logs  
 WAREHOUSE_BUCKET="iceberg" # Iceberg tables (changed from "wh")
 ARCHIVE_BUCKET="archive"   # Historical data (optional)
+TEMP_BUCKET="temp"         # Temporary data
 
 # Colors for output
 RED='\033[0;31m'
@@ -100,6 +101,7 @@ create_buckets() {
     create_bucket_if_not_exists $LOGS_BUCKET "Application and system logs"
     create_bucket_if_not_exists $WAREHOUSE_BUCKET "Iceberg tables and analytics data"
     create_bucket_if_not_exists $ARCHIVE_BUCKET "Historical data"
+    create_bucket_if_not_exists $TEMP_BUCKET "Temporary data"
 }
 
 # Function to create folder structure within buckets

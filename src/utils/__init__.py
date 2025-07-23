@@ -13,10 +13,10 @@ from .session import (
 )
 
 # Logging utilities
-from .logger import HybridLogger
+from .logger import Logger
 
 # Log parsing utilities
-from .log_parser import main as parse_logs
+from .log_parser import LogParser
 
 __all__ = [
     # Session management
@@ -25,7 +25,7 @@ __all__ = [
     "S3FileSystemConfig",
     "create_spark_session",
     # Logging
-    "HybridLogger",
+    "Logger",
     # Log parsing
-    "log_parser",
+    "LogParser",
 ]

@@ -129,7 +129,7 @@ services:
       - ./spark-defaults.conf:/opt/bitnami/spark/conf/spark-defaults.conf
       - ./log4j2.properties:/opt/bitnami/spark/conf/log4j2.properties:ro
     command: /opt/bitnami/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
-    scale: 2  # This creates 2 worker instances
+    scale: 4
   postgres:
     image: bitnami/postgresql:17.5.0
     networks:
@@ -214,6 +214,7 @@ services:
           - raw.minio
           - archive.minio
           - logs.minio
+          - temp.minio
     environment:
       - MINIO_ROOT_USER=admin
       - MINIO_ROOT_PASSWORD=password
@@ -273,6 +274,7 @@ services:
       - ./src/dagster/dagster.yaml:/opt/dagster/dagster.yaml
       - /var/run/docker.sock:/var/run/docker.sock
       - /tmp/io_manager_storage:/tmp/io_manager_storage
+      - ./spark-logs:/opt/dagster/app/spark-logs
     networks:
       - spark-network 
     depends_on:
@@ -291,6 +293,7 @@ services:
       DAGSTER_POSTGRES_DB: 'dagster'
       DAGSTER_HOME: /opt/dagster
     volumes: 
+      - ./spark-logs:/opt/dagster/app/spark-logs
       - ./src:/opt/dagster/app/src
       - ./src/dagster/dagster.yaml:/opt/dagster/dagster.yaml
       - /var/run/docker.sock:/var/run/docker.sock

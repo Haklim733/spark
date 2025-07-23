@@ -27,21 +27,11 @@ from src.utils import (
 def spark_connect_iceberg_session():
     """Create Spark Connect session with Iceberg configuration"""
 
-    # Create S3 configuration
-    s3_config = S3FileSystemConfig(
-        endpoint="minio:9000",
-        region="us-east-1",
-        access_key="admin",
-        secret_key="password",
-    )
-
-    # Create Iceberg configuration
-    iceberg_config = IcebergConfig(s3_config)
-
+    # FIXED: Use the same approach as create_tables.py
     spark = create_spark_session(
         app_name="SparkConnectIcebergTest",
         spark_version=SparkVersion.SPARK_CONNECT_3_5,
-        iceberg_config=iceberg_config,
+        catalog="iceberg",  # ← Add this to match create_tables.py
     )
     yield spark
     spark.stop()
@@ -103,13 +93,9 @@ class TestSparkConnectIceberg:
         namespaces = [row.namespace for row in namespaces_df.collect()]
         print(f"   Available namespaces: {namespaces}")
 
-        # Clean up - drop the namespace
-        spark_connect_iceberg_session.sql(f"DROP NAMESPACE IF EXISTS {namespace_name}")
-        print(f"✅ Dropped namespace: {namespace_name}")
-
     def test_iceberg_table_creation(self, spark_connect_iceberg_session):
         """Test creating Iceberg table with explicit USING iceberg"""
-        namespace_name = "test_table_namespace"
+        namespace_name = "test"
         table_name = "test_table"
         full_table_name = f"{namespace_name}.{table_name}"
 
@@ -138,7 +124,6 @@ class TestSparkConnectIceberg:
 
         # Clean up
         spark_connect_iceberg_session.sql(f"DROP TABLE IF EXISTS {full_table_name}")
-        spark_connect_iceberg_session.sql(f"DROP NAMESPACE IF EXISTS {namespace_name}")
         print(f"✅ Cleaned up Iceberg table and namespace")
 
     def test_iceberg_catalog_metadata(self, spark_connect_iceberg_session):
@@ -186,7 +171,7 @@ class TestSparkConnectIceberg:
 
     def test_iceberg_minimal_insert(self, spark_connect_iceberg_session):
         """Test inserting a minimal row into an Iceberg table using Spark Connect"""
-        namespace_name = "test_insert_namespace"
+        namespace_name = "test"
         table_name = "test_insert_table"
         full_table_name = f"{namespace_name}.{table_name}"
 
@@ -221,11 +206,10 @@ class TestSparkConnectIceberg:
 
         # Clean up
         spark_connect_iceberg_session.sql(f"DROP TABLE IF EXISTS {full_table_name}")
-        spark_connect_iceberg_session.sql(f"DROP NAMESPACE IF EXISTS {namespace_name}")
 
     def test_iceberg_table_read(self, spark_connect_iceberg_session):
         """Test reading from the table created in test_iceberg_table_creation using .show() and .take()"""
-        namespace_name = "test_table_namespace"
+        namespace_name = "test_spark_connect_iceberg"
         table_name = "test_table"
         full_table_name = f"{namespace_name}.{table_name}"
 

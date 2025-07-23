@@ -98,29 +98,33 @@ class IcebergConfig(SparkConfig):
 
 @dataclass
 class PerformanceConfig(SparkConfig):
-    """Configuration class for job-specific performance settings"""
+    """Configuration class for Spark performance settings"""
 
-    # Simple, reasonable defaults that work for wide range
-    shuffle_partitions: int = 8  # Conservative start
-    min_partitions: int = 1  # Handle tiny data
-    max_partitions: int = 64  # Handle large data
-    max_partition_bytes: str = "128m"  # Reasonable chunk size
-    advisory_partition_size: str = "64m"  # Target size
-
-    # Optional overrides
-    broadcast_join_threshold: Optional[str] = None
+    adaptive_query_execution: bool = True
+    shuffle_partitions: int = 200
+    max_partition_bytes: str = "128m"
+    advisory_partition_size: str = "128m"
+    skew_join_enabled: bool = True
+    skewed_partition_threshold: str = "256m"
     arrow_pyspark_enabled: bool = True
     use_kryo_serializer: bool = False
 
     @property
     def config(self) -> Dict[str, str]:
-        """Get job-specific Spark configuration"""
+        """Get Spark configuration dictionary for performance settings"""
         configs = {
+            "spark.sql.adaptive.enabled": str(self.adaptive_query_execution).lower(),
+            "spark.sql.adaptive.coalescePartitions.enabled": str(
+                self.adaptive_query_execution
+            ).lower(),
+            "spark.sql.adaptive.skewJoin.enabled": str(self.skew_join_enabled).lower(),
+            "spark.sql.adaptive.localShuffleReader.enabled": str(
+                self.adaptive_query_execution
+            ).lower(),
             "spark.sql.shuffle.partitions": str(self.shuffle_partitions),
             "spark.sql.files.maxPartitionBytes": self.max_partition_bytes,
             "spark.sql.adaptive.advisoryPartitionSizeInBytes": self.advisory_partition_size,
-            "spark.sql.adaptive.minNumPostShufflePartitions": str(self.min_partitions),
-            "spark.sql.adaptive.maxNumPostShufflePartitions": str(self.max_partitions),
+            "spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes": self.skewed_partition_threshold,
             "spark.sql.execution.arrow.pyspark.enabled": str(
                 self.arrow_pyspark_enabled
             ).lower(),
@@ -128,12 +132,6 @@ class PerformanceConfig(SparkConfig):
                 self.arrow_pyspark_enabled
             ).lower(),
         }
-
-        if self.broadcast_join_threshold is not None:
-            configs["spark.sql.autoBroadcastJoinThreshold"] = (
-                self.broadcast_join_threshold
-            )
-
         if self.use_kryo_serializer:
             configs["spark.serializer"] = "org.apache.spark.serializer.KryoSerializer"
 
@@ -208,14 +206,30 @@ def create_spark_session(
     log4j_config: Optional[Log4jConfig] = None,
     **additional_configs,
 ) -> SparkSession:
-    """Create a Spark session with sensible defaults"""
+    """
+    Create a Spark session based on version enum with optional Iceberg configuration
 
+    Args:
+        spark_version: SparkVersion enum specifying the type of session to create
+        app_name: Name of the Spark application (used as prefix for event logs)
+        catalog: Optional catalog to use (defaults to spark_catalog); enter iceberg catalog if using iceberg
+        iceberg_config: Optional IcebergConfig for Iceberg integration (defaults to Iceberg)
+        performance_config: Optional PerformanceConfig for performance tuning
+        s3_config: Optional S3FileSystemConfig for S3/MinIO access without Iceberg
+        log4j_config: Optional Log4jConfig for logging configuration
+        **additional_configs: Additional Spark configurations (overrides defaults)
+
+    Returns:
+        SparkSession: Configured Spark session
+    """
+
+    # Auto-detect app name from __file__ if not provided
     if app_name is None:
         app_name = Path(__file__).stem or "SparkApp"
 
-    # Use provided config or simple default
+    # Use provided performance config or create a default one
     if performance_config is None:
-        performance_config = PerformanceConfig()  # Simple default!
+        performance_config = PerformanceConfig()
 
     if s3_config is None:
         s3_config = S3FileSystemConfig()

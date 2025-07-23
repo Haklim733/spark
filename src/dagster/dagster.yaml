@@ -6,9 +6,9 @@ run_storage:
   class: PostgresRunStorage
   config:
     postgres_db:
-      hostname: postgres  # Changed from dagster_postgresql
-      username: admin     # Changed from dagster
-      password: password  # Changed from dagster
+      hostname: postgres
+      username: admin
+      password: password
       db_name: dagster
       port: 5432
 
@@ -18,9 +18,9 @@ event_log_storage:
   class: PostgresEventLogStorage
   config:
     postgres_db:
-      hostname: postgres  # Changed from dagster_postgresql
-      username: admin     # Changed from dagster
-      password: password  # Changed from dagster
+      hostname: postgres  
+      username: admin
+      password: password
       db_name: dagster
       port: 5432
 
@@ -60,10 +60,13 @@ scheduler:
   module: dagster.core.scheduler
   class: DagsterDaemonScheduler
 
-# Run coordinator - default
+# for hook run requests
 run_coordinator:
   module: dagster.core.run_coordinator
-  class: DefaultRunCoordinator
+  class: QueuedRunCoordinator
+  config:
+    max_concurrent_runs: 10
+    tag_concurrency_limits: [] 
 
 # Telemetry (disable if desired)
 telemetry:

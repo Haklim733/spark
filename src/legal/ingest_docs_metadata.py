@@ -1,119 +1,93 @@
 #!/usr/bin/env python3
 """
-Legal Documents Metadata Processing Pipeline
-Processes legal document metadata files from S3 into legal.docs_metadata table
+Legal Documents Metadata Raw Ingestion Pipeline (ELT Approach)
+Loads raw legal document metadata files from S3 into legal.docs_metadata_raw table
+No transformations - pure data loading with memory-aware distributed processing
 """
 import time
 from pathlib import Path
 from typing import Optional
-
-from pyspark.sql import SparkSession
-from pyspark.sql.types import StringType, LongType, TimestampType
+from src.utils.logger import generate_job_id
+from pyspark.sql import SparkSession, DataFrame
+from pyspark.sql.types import StringType
 from pyspark.sql.functions import (
     col,
-    coalesce,
     current_timestamp,
-    get_json_object,
     lit,
+    input_file_name,
+    regexp_extract,
 )
 from src.utils.session import create_spark_session, SparkVersion
-from src.utils.logger import HybridLogger
-from src.utils.metrics import ErrorCode, Operation, OperationStatus
+from src.utils.logger import Logger
+from src.utils.metrics import Operation, OperationStatus
 from src.utils.ingest import (
-    InsertMode,
+    insert_partitioned_data,
     calculate_job_metrics,
-    check_table_exists,
-    generate_job_id,
-    insert_records,
-    count_files,
-    read_files,
-    safe_cast_columns,
-    _safe_add_distributed_columns,
+    discover_files,
+    create_memory_aware_partitions,
+    create_partition_metadata,
+    create_partition_distribution_dataframe,
+    process_partitions_spark_connect_native,
+    cleanup_intermediate_storage,
 )
-from src.schemas.schema import SchemaManager
-
-# Initialize SchemaManager and get schema version
-schema_manager = SchemaManager()
-schema_dict = schema_manager.get_schema("legal_doc_metadata")
-SCHEMA_VERSION = schema_dict["schema_version"] if schema_dict else "1.0"
+from src.utils.wap import create_wap_branch_for_batch
 
 
-def process_metadata_files(metadata_df, job_id: str, logger):
-    """Process legal metadata files for legal.docs_metadata table"""
+def load_raw_metadata_files(
+    metadata_df: DataFrame, job_id: str, logger: Logger
+) -> DataFrame:
+    """Load raw metadata files without any JSON extraction (pure ELT)"""
 
     processing_start = time.time()
-
-    # Safely add distributed processing columns first
-    metadata_df = _safe_add_distributed_columns(metadata_df)
-
-    # Process metadata files to match legal.docs_metadata schema (exact column order)
-    processed_df = metadata_df.select(
-        # Match table schema column order exactly
-        col("document_id").cast(StringType()),
-        col("document_type").cast(StringType()),
-        # Extract from JSON with fallback to schema defaults
-        coalesce(
-            get_json_object(col("raw_text"), "$.source"),
-            lit("soli_legal_document_generator"),
-        )
-        .cast(StringType())
-        .alias("source"),
-        coalesce(get_json_object(col("raw_text"), "$.language"), lit("en"))
-        .cast(StringType())
-        .alias("language"),
-        coalesce(get_json_object(col("raw_text"), "$.file_size"), lit(0))
-        .cast(LongType())
-        .alias("file_size"),
-        coalesce(get_json_object(col("raw_text"), "$.method"), lit("spark"))
-        .cast(StringType())
-        .alias("method"),
-        lit(SCHEMA_VERSION).cast(StringType()).alias("schema_version"),
-        col("file_path").cast(StringType()).alias("metadata_file_path"),
-        # REMOVED batch_id - table doesn't expect it
+    # Pure raw loading - no JSON parsing, no business logic
+    raw_df = metadata_df.select(
+        input_file_name().alias("source_file_path").cast(StringType()),  # Full S3 path
+        col("file_path").cast(StringType()),  # From read_files function
+        col("raw_text").cast(StringType()),  # Raw JSON content as-is
         lit(job_id).cast(StringType()).alias("job_id"),
-        coalesce(
-            get_json_object(col("raw_text"), "$.generated_at"), current_timestamp()
-        ).alias("generated_at"),
-        current_timestamp().alias("loaded_at"),
+        regexp_extract(input_file_name(), r".*/(\d{8})/.*", 1)
+        .alias("source_date")
+        .cast(StringType()),
+        current_timestamp().alias("ingested_at"),
         current_timestamp().alias("updated_at"),
-        # Use the safely added distributed processing columns
-        col("spark_partition_id"),
-        col("task_execution_id"),
     )
-
-    # Filter out null document_ids
-    processed_df = processed_df.filter(col("document_id").isNotNull())
-
-    record_count = int(processed_df.count())
+    record_count = int(raw_df.count())
     processing_time = time.time() - processing_start
 
     logger.log(
         Operation.DATAFRAME_OPERATION.value,
         OperationStatus.SUCCESS.value,
         {
-            "operation": "process_metadata_files_complete",
+            "operation": "load_raw_metadata_files_complete",
             "processing_time_ms": int(processing_time * 1000),
-            "records_processed": record_count,
+            "records_loaded": record_count,
+            "transformation_applied": "none",  # Pure ELT
         },
     )
 
-    return processed_df
+    return raw_df
 
 
 def main(
     namespace: str,
     table_name: str,
     file_path_pattern: str,
+    app_name: str,
+    batch_id: str,
+    spark_session: Optional[SparkSession],
     limit: Optional[int] = None,
-    spark_session: Optional[SparkSession] = None,
+    temp_storage_path: Optional[str] = None,
+    worker_memory_mb: int = 700,
+    memory_safety_factor: float = 0.6,
+    processing_overhead_factor: float = 3.0,
 ):
-    """Main function to process legal document metadata"""
-    app_name = Path(__file__).stem
+    """Main function for raw metadata ingestion with memory-aware distributed processing"""
+    job_id = generate_job_id(app_name)
 
     # Use provided Spark session or create a new one
     if spark_session is not None:
         spark = spark_session
-        should_stop_spark = False  # Don't stop session we didn't create
+        should_stop_spark = False
     else:
         spark = create_spark_session(
             spark_version=SparkVersion.SPARK_CONNECT_3_5,
@@ -121,121 +95,223 @@ def main(
             catalog="iceberg",
             additional_configs={"spark.wap.branch": "staging"},
         )
-        should_stop_spark = True  # Stop session we created
+        should_stop_spark = True
 
     try:
-        job_id = generate_job_id()
         job_start_time = time.time()
 
-        with HybridLogger(
-            spark=spark,
-            app_name=app_name,
-            manage_spark=False,
-        ) as logger:
+        with Logger(spark=spark_session, app_name=app_name, job_id=job_id) as logger:
 
-            print(f"📋 Starting legal documents metadata processing...")
-            print(f"📁 Source: s3://raw/docs/legal (metadata files only)")
+            print(
+                f"📋 Starting memory-aware legal documents metadata ingestion (ELT)..."
+            )
+            print(f"📁 Source: {file_path_pattern}")
             print(f"🎯 Target: {namespace}.{table_name}")
             print(f"📋 Job ID: {job_id}")
+            print(f"🔧 Processing: Raw loading only (no transformations)")
+            f"🧠 Worker memory: {worker_memory_mb}MB (safety factor: {memory_safety_factor})"
 
-            try:
-                print("📋 Loading legal document metadata files...")
+            if not temp_storage_path:
+                temp_storage_path = f"s3a://temp/legal_metadata_raw/{job_id}"
 
-                # Define extraction rules for metadata from file paths
-                extraction_rules = {
-                    "document_type": r"s3a:\/\/raw\/docs\/legal\/[^\/]+\/([^\/]+)\/",  # Extract doc type
-                    "document_id": r"\/([^\/]+?)(?:\.[^.]*)?$",  # Extract filename without extension at end of path
-                    "year": r"s3a:\/\/raw\/docs\/legal\/(\d{4})\d{4}\/",  # Extract year from date folder
-                    "month": r"s3a:\/\/raw\/docs\/legal\/\d{4}(\d{2})\d{2}\/",  # Extract month from date folder
-                    "day": r"s3a:\/\/raw\/docs\/legal\/\d{6}(\d{2})\/",  # Extract day from date folder
+            print(f"💾 Temp storage: {temp_storage_path}")
+
+            # Calculate safe partition memory limit
+            max_partition_memory_mb = int(worker_memory_mb * memory_safety_factor)
+
+            print(f"📏 Max partition memory: {max_partition_memory_mb}MB")
+
+            # STAGE 1: Discover all files with their sizes
+            logger.log(
+                "memory_aware_workflow_started",
+                "info",
+                {
+                    "file_path_pattern": file_path_pattern,
+                    "worker_memory_mb": worker_memory_mb,
+                    "max_partition_memory_mb": max_partition_memory_mb,
+                    "job_id": job_id,
+                },
+            )
+
+            files_with_sizes_df = discover_files(
+                spark=spark,
+                file_path_pattern=file_path_pattern,
+                extraction_rules={
+                    "date": r"(\d{8})",
+                    "doc_type": r"\d{8}/([^/]+)/",
+                },
+                logger=logger,
+            )
+
+            total_files = files_with_sizes_df.count()
+            logger.log(
+                "file_discovery_completed",
+                "info",
+                {"total_files_discovered": total_files},
+            )
+
+            # STAGE 2: Create memory-aware partitions
+            memory_safe_partitions = create_memory_aware_partitions(
+                files_with_sizes_df=files_with_sizes_df,
+                max_partition_memory_mb=max_partition_memory_mb,
+                processing_overhead_factor=processing_overhead_factor,
+                spark=spark,
+                logger=logger,
+            )
+
+            # STAGE 3: Generate partition metadata
+            partition_metadata = create_partition_metadata(
+                files_with_sizes_df=files_with_sizes_df,
+                memory_safe_partitions=memory_safe_partitions,
+                processing_overhead_factor=processing_overhead_factor,
+                logger=logger,
+            )
+
+            logger.log(
+                "memory_aware_partitions_created",
+                "info",
+                {
+                    "total_partitions": len(partition_metadata),
+                    "max_partition_memory_mb": max_partition_memory_mb,
+                },
+            )
+
+            # STAGE 4: Create distribution DataFrame for mapInPandas
+            partition_distribution_df = create_partition_distribution_dataframe(
+                spark=spark, partition_metadata=partition_metadata, logger=logger
+            )
+
+            # STAGE 5: Process partitions using mapInPandas
+            processing_results_df = process_partitions_spark_connect_native(
+                spark=spark,
+                partition_distribution_df=partition_distribution_df,
+                processing_func=lambda df: load_raw_metadata_files(df, job_id, logger),
+                job_id=job_id,
+                temp_storage_path=temp_storage_path,
+                fail_fast=True,
+                logger=logger,
+            )
+
+            # STAGE 6: Collect results and create processing state
+            total_partitions = processing_results_df.count()
+            successful_partitions = processing_results_df.filter(
+                col("status") == "success"
+            ).count()
+            partial_success_partitions = processing_results_df.filter(
+                col("status") == "partial_success"
+            ).count()
+            failed_partitions = processing_results_df.filter(
+                col("status") == "failed"
+            ).count()
+
+            # Get intermediate file paths for successful partitions
+            intermediate_paths = [
+                row.output_path
+                for row in processing_results_df.filter(col("output_path").isNotNull())
+                .select("output_path")
+                .collect()
+            ]
+
+            # Calculate total records processed
+            total_records_processed = (
+                processing_results_df.agg({"record_count": "sum"}).collect()[0][0] or 0
+            )
+
+            processing_state = {
+                "status": "success" if successful_partitions > 0 else "failed",
+                "total_records_processed": total_records_processed,
+                "total_partitions": total_partitions,
+                "successful_partitions": successful_partitions,
+                "failed_partitions": failed_partitions,
+                "intermediate_file_paths": intermediate_paths,
+            }
+
+            logger.log(
+                "mapinpandas_processing_completed",
+                "info",
+                {
+                    "total_partitions": total_partitions,
+                    "successful_partitions": successful_partitions,
+                    "failed_partitions": failed_partitions,
+                    "total_records_processed": total_records_processed,
+                    "intermediate_files_created": len(intermediate_paths),
+                },
+            )
+
+            # STAGE 7: Create WAP branch and insert data
+            create_wap_branch_for_batch(
+                spark=spark,
+                table_name=table_name,
+                namespace=namespace,
+                batch_date=batch_id,
+                logger=logger,
+            )
+
+            insert_state = insert_partitioned_data(
+                processing_state=processing_state,
+                table_name=table_name,
+                namespace=namespace,
+                wap_branch=batch_id,
+                job_id=job_id,
+                logger=logger,
+            )
+
+            # STAGE 8: Cleanup intermediate storage
+            if insert_state["status"] == "success":
+                cleanup_result = cleanup_intermediate_storage(
+                    temp_storage_path=temp_storage_path,
+                    job_id=job_id,
+                    retention_days=7,  # Keep for 7 days
+                    logger=logger,
+                )
+                logger.log("cleanup_completed", "info", cleanup_result)
+
+            # Calculate job metrics
+            job_metrics = calculate_job_metrics(
+                insert_results={
+                    "total_records": insert_state["total_records_inserted"]
+                },
+                job_start_time=job_start_time,
+                logger=logger,
+                files_count=total_files,
+                records_count=total_records_processed,
+            )
+
+            job_metrics.update(
+                {
+                    "processing_approach": "memory_aware_mapinpandas_elt",
+                    "transformations_applied": "none",
+                    "worker_memory_mb": worker_memory_mb,
+                    "max_partition_memory_mb": max_partition_memory_mb,
+                    "memory_safety_factor": memory_safety_factor,
+                    "processing_overhead_factor": processing_overhead_factor,
+                    "total_files_discovered": total_files,
+                    "memory_partitions_created": len(partition_metadata),
+                    "processing_state": processing_state,
+                    "insert_result": insert_state,
+                    "cleanup_result": (
+                        cleanup_result if "cleanup_result" in locals() else None
+                    ),
                 }
+            )
 
-                # List metadata files only
-                files_count = count_files(
-                    spark,
-                    file_path_pattern,
-                    logger,
-                    limit=limit,
-                )
+            print(
+                f"✅ Memory-aware legal documents metadata ingestion completed successfully"
+            )
+            print(
+                f"📊 Job metrics: {job_metrics['job_status']} - {job_metrics.get('total_records_inserted', 0)} records"
+            )
+            print(
+                f"🔍 Files processed: {total_files} files in {len(partition_metadata)} memory-safe partitions"
+            )
+            print(
+                f"⚡ Success rate: {successful_partitions}/{total_partitions} partitions successful"
+            )
 
-                print(f"📋 Found {files_count} metadata files")
-
-                # Read metadata files as TEXT (not JSON) so we can use get_json_object
-                metadata_df = read_files(
-                    spark=spark,
-                    file_paths=file_path_pattern,
-                    mode="text",  # Back to text mode for get_json_object
-                    extraction_rules=extraction_rules,
-                    logger=logger,
-                )
-
-                # Process metadata files for legal.docs_metadata table
-                processed_df = process_metadata_files(metadata_df, job_id, logger)
-                processed_df = safe_cast_columns(
-                    df=processed_df,
-                    columns=["generated_at"],
-                    col_type=TimestampType,
-                    logger=logger,
-                )
-
-                check_table_exists(spark, namespace, table_name, logger)
-
-                insert_results = insert_records(
-                    namespace=namespace,
-                    table_name=table_name,
-                    data=processed_df,
-                    hybrid_logger=logger,
-                    mode=InsertMode.OVERWRITE,
-                )
-
-                job_metrics = calculate_job_metrics(
-                    insert_results=insert_results,
-                    job_start_time=job_start_time,
-                    hybrid_logger=logger,
-                    files_count=files_count,  # Number of metadata files
-                    records_count=metadata_df.count(),  # Number of records in those files
-                )
-
-                print(f"✅ Legal documents metadata processing completed successfully")
-                print(
-                    f"📊 Job metrics: {job_metrics['job_status']} - {job_metrics['records_inserted']} records"
-                )
-
-                return job_metrics
-
-            except FileNotFoundError as e:
-                logger.log(
-                    Operation.FILE_READ.value,
-                    OperationStatus.FAILURE.value,
-                    {
-                        "error_code": ErrorCode.FILE_NOT_FOUND.value,
-                        "source_path": file_path_pattern,
-                    },
-                )
-                raise
-            except PermissionError as e:
-                logger.log(
-                    Operation.FILE_READ.value,
-                    OperationStatus.FAILURE.value,
-                    {
-                        "error_code": ErrorCode.PERMISSION_DENIED.value,
-                        "source_path": file_path_pattern,
-                    },
-                )
-                raise
-            except Exception as e:
-                logger.log(
-                    Operation.FILE_READ.value,
-                    OperationStatus.ERROR.value,
-                    {
-                        "error_code": ErrorCode.PROCESSING_ERROR.value,
-                        "context": "legal_documents_metadata_processing",
-                    },
-                )
-                raise
+            return job_metrics
 
     except Exception as e:
-        print(f"❌ Error in legal documents metadata processing: {e}")
+        print(f"❌ Error in memory-aware legal documents metadata ingestion: {e}")
         raise
     finally:
         if should_stop_spark:
@@ -243,8 +319,19 @@ def main(
 
 
 if __name__ == "__main__":
+    app_name = Path(__file__).stem
+    batch_id = time.strftime("%Y%m%d")  # Use date format for batch_id
+
     main(
         namespace="legal",
-        table_name="docs_metadata",
+        table_name="docs_metadata_raw",
         file_path_pattern="s3a://raw/docs/legal/**/**/metadata/*.json",
+        app_name=app_name,
+        batch_id=batch_id,
+        spark_session=None,  # Will create new session
+        use_partitioned_processing=True,
+        temp_storage_path="s3a://temp-bucket/legal_metadata_raw",
+        worker_memory_mb=700,  # Your constraint
+        memory_safety_factor=0.6,  # 60% of worker memory for safety
+        processing_overhead_factor=3.0,  # Processing uses 3x raw data size
     )

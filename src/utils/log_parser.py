@@ -1,1208 +1,708 @@
 #!/usr/bin/env python3
 """
-Parse Spark Event Logs to extract shuffling metrics and performance data
-Enhanced to work with HybridLogger and retrieve logs from multiple sources
+Enhanced Log Parser for Spark Logs
+Preserves all correlation tracking and complex metrics extraction
 """
 
 import json
-import sys
 import os
 import glob
-import re
+import time
+import uuid
 from collections import defaultdict
-import argparse
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
+from datetime import datetime
+import builtins
+
+from pyspark.sql import SparkSession, DataFrame
+from pyspark.sql.types import *
 
 
-# ANSI color codes for better readability
-class Colors:
-    HEADER = "\033[95m"
-    OKBLUE = "\033[94m"
-    OKCYAN = "\033[96m"
-    OKGREEN = "\033[92m"
-    WARNING = "\033[93m"
-    FAIL = "\033[91m"
-    ENDC = "\033[0m"
-    BOLD = "\033[1m"
-    UNDERLINE = "\033[4m"
+class LogParser:
+    """Enhanced Spark log parser with Iceberg integration and correlation tracking"""
 
-
-class HybridLogRetriever:
-    """Enhanced log retriever that works with HybridLogger output"""
-
-    def __init__(self, spark_logs_dir: str = "./spark-logs"):
+    def __init__(
+        self,
+        job_id: str,
+        spark_logs_dir: str = "./spark-logs",
+        dagster_run_id: Optional[str] = None,
+    ):
         self.spark_logs_dir = spark_logs_dir
-        self.logs = {
-            "executor_logs": [],
-            "driver_logs": [],
-            "custom_metrics": [],
-            "business_events": [],
-            "performance_metrics": [],
-            "errors": [],
-        }
+        self.dagster_run_id = dagster_run_id or f"dagster_run_{int(time.time())}"
+        self.job_id = job_id
+        self.parser_version = "2.0.0"
 
-    def find_log_files(self) -> Dict[str, List[str]]:
-        """Find all log files in the spark-logs directory"""
+        # Storage for parsed log entries
+        self.parsed_logs = []
+
+        # Correlation tracking
+        self.job_correlations = defaultdict(list)
+        self.application_correlations = defaultdict(list)
+
+    def discover_log_files(self) -> Dict[str, List[str]]:
+        """Discover all available log files"""
+        print(f"🔍 Discovering log files in {self.spark_logs_dir}")
+
         log_files = {
-            "executor_stdout": [],
-            "executor_stderr": [],
-            "driver_logs": [],
             "event_logs": [],
-            "worker_logs": [],
+            "app_logs": [],
+            "executor_logs": [],
+            "history_logs": [],
+            "ui_logs": [],
         }
-
-        # Find executor stdout logs
-        executor_stdout_pattern = os.path.join(
-            self.spark_logs_dir, "**", "executor", "*", "stdout"
-        )
-        log_files["executor_stdout"] = glob.glob(
-            executor_stdout_pattern, recursive=True
-        )
-
-        # Find executor stderr logs
-        executor_stderr_pattern = os.path.join(
-            self.spark_logs_dir, "**", "executor", "*", "stderr"
-        )
-        log_files["executor_stderr"] = glob.glob(
-            executor_stderr_pattern, recursive=True
-        )
-
-        # Find driver logs
-        driver_pattern = os.path.join(self.spark_logs_dir, "spark-driver.out")
-        if os.path.exists(driver_pattern):
-            log_files["driver_logs"] = [driver_pattern]
 
         # Find event logs (JSON format)
-        event_pattern = os.path.join(self.spark_logs_dir, "*.json")
-        log_files["event_logs"] = glob.glob(event_pattern)
+        event_pattern = os.path.join(self.spark_logs_dir, "**", "*.json")
+        log_files["event_logs"] = glob.glob(event_pattern, recursive=True)
 
-        # Find worker logs
-        worker_pattern = os.path.join(self.spark_logs_dir, "**", "spark-worker.out")
-        log_files["worker_logs"] = glob.glob(worker_pattern, recursive=True)
+        # Find app logs from Logger
+        app_pattern = os.path.join(self.spark_logs_dir, "app", "**", "*.log")
+        log_files["app_logs"] = glob.glob(app_pattern, recursive=True)
+
+        # Find executor logs
+        executor_pattern = os.path.join(
+            self.spark_logs_dir, "**", "executor", "*", "stdout"
+        )
+        log_files["executor_logs"] = glob.glob(executor_pattern, recursive=True)
+
+        # Add additional patterns for comprehensive discovery
+        additional_patterns = {
+            "history_logs": os.path.join(self.spark_logs_dir, "**/history/*.json"),
+            "ui_logs": os.path.join(self.spark_logs_dir, "**/ui/**/*.log"),
+        }
+
+        for log_type, pattern in additional_patterns.items():
+            log_files[log_type] = glob.glob(pattern, recursive=True)
+
+        total_files = builtins.sum(len(files) for files in log_files.values())
+        print(f" Found {total_files} log files across {len(log_files)} categories")
 
         return log_files
 
-    def parse_hybrid_logs(
-        self, log_files: List[str]
-    ) -> Dict[str, List[Dict[str, Any]]]:
-        """Parse logs for HybridLogger output"""
-        parsed_logs = {
-            "custom_metrics": [],
-            "business_events": [],
-            "performance_metrics": [],
-            "errors": [],
+    def parse_event_logs(self, event_log_files: List[str]) -> List[Dict[str, Any]]:
+        """Parse Spark event logs into structured format"""
+        parsed_events = []
+
+        for log_file in event_log_files:
+            print(f" Parsing event log: {os.path.basename(log_file)}")
+
+            try:
+                with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
+                    for line_num, line in enumerate(f, 1):
+                        if not line.strip():
+                            continue
+
+                        try:
+                            event = json.loads(line.strip())
+                            parsed_event = self._parse_event_log_entry(
+                                event, log_file, line_num
+                            )
+                            if parsed_event:
+                                parsed_events.append(parsed_event)
+
+                        except json.JSONDecodeError:
+                            continue
+
+            except Exception as e:
+                print(f"❌ Error parsing event log {log_file}: {e}")
+
+        print(f"✅ Parsed {len(parsed_events)} event log entries")
+        return parsed_events
+
+    def _parse_event_log_entry(
+        self, event: Dict[str, Any], log_file: str, line_num: int
+    ) -> Optional[Dict[str, Any]]:
+        """Parse individual event log entry"""
+        event_type = event.get("Event", "")
+
+        if not event_type:
+            return None
+
+        base_entry = {
+            "log_entry_id": str(uuid.uuid4()),
+            "log_source": "event_log",
+            "log_file_path": log_file,
+            "log_line_number": line_num,
+            "raw_log_line": json.dumps(event),
+            "parsed_json_data": json.dumps(event),
+            "parsed_at": datetime.utcnow(),
+            "parser_version": self.parser_version,
+            "dagster_run_id": self.dagster_run_id,
         }
+
+        # Parse based on event type
+        if event_type == "SparkListenerJobStart":
+            return self._parse_job_start_event(event, base_entry)
+        elif event_type == "SparkListenerJobEnd":
+            return self._parse_job_end_event(event, base_entry)
+        elif event_type == "SparkListenerStageCompleted":
+            return self._parse_stage_completed_event(event, base_entry)
+        elif event_type == "SparkListenerTaskEnd":
+            return self._parse_task_end_event(event, base_entry)
+        else:
+            # Generic event parsing
+            base_entry.update(
+                {
+                    "log_type": event_type.replace("SparkListener", "").lower(),
+                    "log_level": "info",
+                    "log_timestamp": self._extract_timestamp_from_event(event),
+                }
+            )
+            return base_entry
+
+    def _parse_job_start_event(
+        self, event: Dict[str, Any], base_entry: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Parse SparkListenerJobStart event"""
+        job_id = str(event.get("Job ID", ""))
+        properties = event.get("Properties", {})
+
+        entry = base_entry.copy()
+        entry.update(
+            {
+                "spark_job_id": job_id,
+                "log_type": "job_start",
+                "log_level": "info",
+                "log_timestamp": datetime.fromtimestamp(
+                    event.get("Submission Time", 0) / 1000
+                ),
+                "start_time": datetime.fromtimestamp(
+                    event.get("Submission Time", 0) / 1000
+                ),
+                "job_group": properties.get("spark.jobGroup.id", ""),
+                "operation_name": properties.get("spark.job.description", ""),
+                "app_name": properties.get("spark.app.name", ""),
+                "status": "running",
+            }
+        )
+
+        # Track stages
+        stage_ids = [stage["Stage ID"] for stage in event.get("Stage Infos", [])]
+        if stage_ids:
+            entry["custom_metrics"] = {"stage_ids": ",".join(map(str, stage_ids))}
+
+        # Add to correlation tracking
+        self.job_correlations[job_id].append(entry["log_entry_id"])
+
+        return entry
+
+    def _parse_job_end_event(
+        self, event: Dict[str, Any], base_entry: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Parse SparkListenerJobEnd event"""
+        job_id = str(event.get("Job ID", ""))
+        completion_time = event.get("Completion Time", 0)
+
+        entry = base_entry.copy()
+        entry.update(
+            {
+                "spark_job_id": job_id,
+                "log_type": "job_end",
+                "log_level": "info",
+                "log_timestamp": datetime.fromtimestamp(completion_time / 1000),
+                "end_time": datetime.fromtimestamp(completion_time / 1000),
+                "status": (
+                    "completed"
+                    if event.get("Job Result", {}).get("Result") == "JobSucceeded"
+                    else "failed"
+                ),
+            }
+        )
+
+        if entry["status"] == "failed":
+            entry.update(
+                {
+                    "log_level": "error",
+                    "error_type": "job_failure",
+                    "error_message": str(event.get("Job Result", {})),
+                }
+            )
+
+        # Add to correlation tracking
+        self.job_correlations[job_id].append(entry["log_entry_id"])
+
+        return entry
+
+    def _parse_stage_completed_event(
+        self, event: Dict[str, Any], base_entry: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Parse SparkListenerStageCompleted event"""
+        stage_info = event.get("Stage Info", {})
+        stage_id = stage_info.get("Stage ID")
+
+        entry = base_entry.copy()
+        entry.update(
+            {
+                "spark_stage_id": stage_id,
+                "log_type": "stage_completed",
+                "log_level": "info",
+                "log_timestamp": datetime.fromtimestamp(
+                    stage_info.get("Completion Time", 0) / 1000
+                ),
+                "start_time": datetime.fromtimestamp(
+                    stage_info.get("Submission Time", 0) / 1000
+                ),
+                "end_time": datetime.fromtimestamp(
+                    stage_info.get("Completion Time", 0) / 1000
+                ),
+                "operation_name": stage_info.get("Stage Name", ""),
+                "status": "completed",
+            }
+        )
+
+        # Calculate duration
+        if stage_info.get("Completion Time") and stage_info.get("Submission Time"):
+            duration = stage_info["Completion Time"] - stage_info["Submission Time"]
+            entry["duration_ms"] = duration
+
+        # Parse shuffle metrics from accumulables
+        shuffle_metrics = self._extract_shuffle_metrics(
+            stage_info.get("Accumulables", [])
+        )
+        entry.update(shuffle_metrics)
+
+        return entry
+
+    def _parse_task_end_event(
+        self, event: Dict[str, Any], base_entry: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Parse SparkListenerTaskEnd event"""
+        task_info = event.get("Task Info", {})
+        task_metrics = event.get("Task Metrics", {})
+
+        entry = base_entry.copy()
+        entry.update(
+            {
+                "spark_stage_id": event.get("Stage ID"),
+                "spark_task_id": task_info.get("Task ID"),
+                "log_type": "task_end",
+                "log_level": "info",
+                "log_timestamp": datetime.fromtimestamp(
+                    task_info.get("Finish Time", 0) / 1000
+                ),
+                "start_time": datetime.fromtimestamp(
+                    task_info.get("Launch Time", 0) / 1000
+                ),
+                "end_time": datetime.fromtimestamp(
+                    task_info.get("Finish Time", 0) / 1000
+                ),
+                "task_executor_id": task_info.get("Executor ID", ""),
+                "status": "completed",
+            }
+        )
+
+        # Calculate task duration
+        if task_info.get("Finish Time") and task_info.get("Launch Time"):
+            duration = task_info["Finish Time"] - task_info["Launch Time"]
+            entry.update(
+                {
+                    "task_duration_ms": duration,
+                    "duration_ms": duration,
+                }
+            )
+
+        # Parse task metrics
+        if task_metrics:
+            entry.update(self._extract_task_metrics(task_metrics))
+
+        return entry
+
+    def _extract_shuffle_metrics(
+        self, accumulables: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Extract shuffle metrics from accumulables"""
+        metrics = {}
+
+        for acc in accumulables:
+            name = acc.get("Name", "").lower()
+            value = acc.get("Value", 0)
+
+            try:
+                value = int(value) if isinstance(value, str) else int(value)
+            except (ValueError, TypeError):
+                value = 0
+
+            if "shuffle.read" in name and "bytes" in name:
+                metrics["shuffle_read_bytes"] = (
+                    metrics.get("shuffle_read_bytes", 0) + value
+                )
+            elif "shuffle.write" in name and "bytes" in name:
+                metrics["shuffle_write_bytes"] = (
+                    metrics.get("shuffle_write_bytes", 0) + value
+                )
+            elif "shuffle.read" in name and "records" in name:
+                metrics["shuffle_read_records"] = (
+                    metrics.get("shuffle_read_records", 0) + value
+                )
+            elif "shuffle.write" in name and "records" in name:
+                metrics["shuffle_write_records"] = (
+                    metrics.get("shuffle_write_records", 0) + value
+                )
+            elif "shuffle.write.time" in name:
+                metrics["shuffle_write_time_ns"] = (
+                    metrics.get("shuffle_write_time_ns", 0) + value
+                )
+            elif "shuffle.read" in name and "wait" in name:
+                metrics["shuffle_read_wait_time_ns"] = (
+                    metrics.get("shuffle_read_wait_time_ns", 0) + value
+                )
+
+        return metrics
+
+    def _extract_task_metrics(self, task_metrics: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract task-level metrics"""
+        metrics = {}
+
+        # Memory metrics
+        if "Memory Bytes Spilled" in task_metrics:
+            metrics["memory_spilled_bytes"] = task_metrics["Memory Bytes Spilled"]
+        if "Disk Bytes Spilled" in task_metrics:
+            metrics["disk_spilled_bytes"] = task_metrics["Disk Bytes Spilled"]
+
+        # GC metrics
+        if "JVM GC Time" in task_metrics:
+            metrics["task_gc_time_ms"] = task_metrics["JVM GC Time"]
+
+        # Result size
+        if "Result Size" in task_metrics:
+            metrics["task_result_size_bytes"] = task_metrics["Result Size"]
+
+        return metrics
+
+    def parse_hybrid_logs(self, log_files: List[str]) -> List[Dict[str, Any]]:
+        """Parse hybrid logs (app logs and executor logs)"""
+        print(f"🔧 Parsing {len(log_files)} hybrid log files")
+
+        parsed_logs = []
 
         for log_file in log_files:
             try:
                 with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read()
+                    for line_num, line in enumerate(f, 1):
+                        if not line.strip():
+                            continue
 
-                lines = content.split("\n")
-                for line_num, line in enumerate(lines, 1):
-                    if line.strip():
-                        # Parse different log types from HybridLogger
-                        if "CUSTOM_METRICS:" in line:
-                            try:
+                        # Parse JSON log entries
+                        try:
+                            if "{" in line and "}" in line:
                                 json_start = line.find("{")
-                                if json_start != -1:
-                                    json_str = line[json_start:]
-                                    parsed_metrics = json.loads(json_str)
-                                    parsed_logs["custom_metrics"].append(
-                                        {
-                                            "file": log_file,
-                                            "line": line_num,
-                                            "timestamp": self.extract_timestamp(line),
-                                            "data": parsed_metrics,
-                                        }
-                                    )
-                            except json.JSONDecodeError:
-                                continue
+                                json_str = line[json_start:]
+                                data = json.loads(json_str)
 
-                        elif "BUSINESS_EVENT:" in line:
-                            try:
-                                json_start = line.find("{")
-                                if json_start != -1:
-                                    json_str = line[json_start:]
-                                    parsed_event = json.loads(json_str)
-                                    parsed_logs["business_events"].append(
-                                        {
-                                            "file": log_file,
-                                            "line": line_num,
-                                            "timestamp": self.extract_timestamp(line),
-                                            "data": parsed_event,
-                                        }
-                                    )
-                            except json.JSONDecodeError:
-                                continue
+                                parsed_entry = self._parse_hybrid_log_entry(
+                                    data, log_file, line_num
+                                )
+                                if parsed_entry:
+                                    parsed_logs.append(parsed_entry)
 
-                        elif "PERFORMANCE_METRICS:" in line:
-                            try:
-                                json_start = line.find("{")
-                                if json_start != -1:
-                                    json_str = line[json_start:]
-                                    parsed_perf = json.loads(json_str)
-                                    parsed_logs["performance_metrics"].append(
-                                        {
-                                            "file": log_file,
-                                            "line": line_num,
-                                            "timestamp": self.extract_timestamp(line),
-                                            "data": parsed_perf,
-                                        }
-                                    )
-                            except json.JSONDecodeError:
-                                continue
-
-                        elif "ERROR:" in line:
-                            try:
-                                json_start = line.find("{")
-                                if json_start != -1:
-                                    json_str = line[json_start:]
-                                    parsed_error = json.loads(json_str)
-                                    parsed_logs["errors"].append(
-                                        {
-                                            "file": log_file,
-                                            "line": line_num,
-                                            "timestamp": self.extract_timestamp(line),
-                                            "data": parsed_error,
-                                        }
-                                    )
-                            except json.JSONDecodeError:
-                                continue
+                        except json.JSONDecodeError:
+                            continue
 
             except Exception as e:
-                print(f"Error reading {log_file}: {e}")
+                print(f"❌ Error parsing hybrid log {log_file}: {e}")
 
+        print(f"✅ Parsed {len(parsed_logs)} hybrid log entries")
         return parsed_logs
 
-    def extract_timestamp(self, line: str) -> str:
-        """Extract timestamp from log line"""
-        patterns = [
-            r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})",
-            r"(\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2})",
-            r"(\d{2}:\d{2}:\d{2})",
+    def _parse_hybrid_log_entry(
+        self, data: Dict[str, Any], log_file: str, line_num: int
+    ) -> Optional[Dict[str, Any]]:
+        """Parse individual hybrid log entry"""
+        base_entry = {
+            "log_entry_id": str(uuid.uuid4()),
+            "log_source": "hybrid_logger",
+            "log_file_path": log_file,
+            "log_line_number": line_num,
+            "log_timestamp": self._parse_timestamp(data.get("timestamp", "")),
+            "raw_log_line": json.dumps(data),
+            "parsed_json_data": json.dumps(data),
+            "parsed_at": datetime.utcnow(),
+            "parser_version": self.parser_version,
+            "dagster_run_id": self.dagster_run_id,
+        }
+
+        # Extract common fields
+        if "job_id" in data:
+            base_entry["spark_job_id"] = str(data["job_id"])
+        if "operation" in data:
+            base_entry["operation_name"] = data["operation"]
+        if "status" in data:
+            base_entry["status"] = data["status"]
+
+        # Determine log type and level
+        if "exception" in data or "error" in data:
+            base_entry.update(
+                {
+                    "log_type": "error",
+                    "log_level": "error",
+                    "error_message": data.get(
+                        "exception", data.get("error", "Unknown error")
+                    ),
+                }
+            )
+        elif "duration_seconds" in data:
+            base_entry.update(
+                {
+                    "log_type": "performance_metric",
+                    "log_level": "info",
+                    "duration_ms": int(data["duration_seconds"] * 1000),
+                }
+            )
+        else:
+            base_entry.update(
+                {
+                    "log_type": "operation",
+                    "log_level": "info",
+                }
+            )
+
+        return base_entry
+
+    def correlate_logs_by_job_id(
+        self, all_logs: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Correlate logs by job_id and add correlation metadata"""
+        print(f"🔗 Correlating {len(all_logs)} log entries by job_id")
+
+        # Group logs by job_id
+        job_groups = defaultdict(list)
+        for log_entry in all_logs:
+            job_id = log_entry.get("spark_job_id")
+            if job_id:
+                job_groups[job_id].append(log_entry)
+
+        # Add correlation metadata
+        for job_id, job_logs in job_groups.items():
+            if len(job_logs) > 1:
+                # Sort by timestamp
+                job_logs.sort(key=lambda x: x.get("log_timestamp", datetime.min))
+
+                # Add correlation info to each log
+                for i, log_entry in enumerate(job_logs):
+                    if "custom_metrics" not in log_entry:
+                        log_entry["custom_metrics"] = {}
+
+                    log_entry["custom_metrics"].update(
+                        {
+                            "correlated_job_id": job_id,
+                            "correlation_sequence": str(i),
+                            "total_correlated_logs": str(len(job_logs)),
+                        }
+                    )
+
+        print(f"✅ Found {len(job_groups)} unique job IDs with correlations")
+        return all_logs
+
+    def _extract_timestamp_from_event(self, event: Dict[str, Any]) -> datetime:
+        """Extract timestamp from event data"""
+        timestamp_fields = ["Timestamp", "Submission Time", "Completion Time"]
+
+        for field in timestamp_fields:
+            if field in event:
+                return datetime.fromtimestamp(event[field] / 1000)
+
+        return datetime.utcnow()
+
+    def _parse_timestamp(self, timestamp_str: str) -> datetime:
+        """Parse timestamp string into datetime"""
+        if not timestamp_str or timestamp_str == "unknown":
+            return datetime.utcnow()
+
+        # Try different timestamp formats
+        formats = [
+            "%Y-%m-%d %H:%M:%S",
+            "%m/%d/%Y %H:%M:%S",
+            "%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S.%f",
         ]
 
-        for pattern in patterns:
-            match = re.search(pattern, line)
-            if match:
-                return match.group(1)
+        for fmt in formats:
+            try:
+                return datetime.strptime(timestamp_str, fmt)
+            except ValueError:
+                continue
 
-        return "unknown"
+        return datetime.utcnow()
 
-    def get_hybrid_logs_summary(self) -> Dict[str, Any]:
-        """Get summary of HybridLogger output"""
-        log_files = self.find_log_files()
-        executor_logs = self.parse_hybrid_logs(log_files["executor_stdout"])
+    def save_to_iceberg(
+        self,
+        logs: List[Dict[str, Any]],
+        spark_session: SparkSession,
+        table_name: str = "dataops.logs",
+    ) -> Dict[str, Any]:
+        """Save parsed logs to Iceberg table"""
+        if not logs:
+            return {"records_inserted": 0, "status": "no_data"}
+
+        print(f" Saving {len(logs)} log entries to {table_name}")
+
+        try:
+            # Convert to Spark DataFrame with proper schema
+            df = self._create_spark_dataframe(logs, spark_session)
+
+            # Write to Iceberg table
+            df.writeTo(table_name).option("write-audit-publish", "true").append()
+
+            result = {
+                "records_inserted": len(logs),
+                "status": "success",
+                "table_name": table_name,
+                "unique_job_ids": len(
+                    set(
+                        log.get("spark_job_id")
+                        for log in logs
+                        if log.get("spark_job_id")
+                    )
+                ),
+                "log_sources": list(set(log.get("log_source") for log in logs)),
+                "log_types": list(set(log.get("log_type") for log in logs)),
+            }
+
+            print(f"✅ Successfully saved {len(logs)} records to {table_name}")
+            return result
+
+        except Exception as e:
+            print(f"❌ Error saving to Iceberg: {e}")
+            return {"records_inserted": 0, "status": "failed", "error": str(e)}
+
+    def _create_spark_dataframe(
+        self, logs: List[Dict[str, Any]], spark_session: SparkSession
+    ) -> DataFrame:
+        """Create Spark DataFrame from parsed logs with comprehensive schema"""
+
+        # Comprehensive schema matching the original SparkLogParser
+        schema = StructType(
+            [
+                StructField("log_entry_id", StringType(), True),
+                StructField("spark_job_id", StringType(), True),
+                StructField("spark_application_id", StringType(), True),
+                StructField("spark_stage_id", IntegerType(), True),
+                StructField("spark_task_id", LongType(), True),
+                StructField("log_source", StringType(), True),
+                StructField("log_type", StringType(), True),
+                StructField("log_level", StringType(), True),
+                StructField("log_timestamp", TimestampType(), True),
+                StructField("log_file_path", StringType(), True),
+                StructField("log_line_number", IntegerType(), True),
+                StructField("operation_name", StringType(), True),
+                StructField("job_group", StringType(), True),
+                StructField("app_name", StringType(), True),
+                StructField("duration_ms", LongType(), True),
+                StructField("start_time", TimestampType(), True),
+                StructField("end_time", TimestampType(), True),
+                StructField("shuffle_read_bytes", LongType(), True),
+                StructField("shuffle_write_bytes", LongType(), True),
+                StructField("shuffle_read_records", LongType(), True),
+                StructField("shuffle_write_records", LongType(), True),
+                StructField("shuffle_write_time_ns", LongType(), True),
+                StructField("shuffle_read_wait_time_ns", LongType(), True),
+                StructField("memory_spilled_bytes", LongType(), True),
+                StructField("disk_spilled_bytes", LongType(), True),
+                StructField("executor_memory_usage_bytes", LongType(), True),
+                StructField("task_duration_ms", LongType(), True),
+                StructField("task_executor_id", StringType(), True),
+                StructField("task_result_size_bytes", LongType(), True),
+                StructField("task_gc_time_ms", LongType(), True),
+                StructField(
+                    "custom_metrics", MapType(StringType(), StringType()), True
+                ),
+                StructField("data_skew_ratio", DoubleType(), True),
+                StructField("record_count", LongType(), True),
+                StructField("unique_keys", LongType(), True),
+                StructField("max_key_frequency", LongType(), True),
+                StructField("executor_count", IntegerType(), True),
+                StructField("executor_cores", IntegerType(), True),
+                StructField("driver_memory_mb", IntegerType(), True),
+                StructField("executor_memory_mb", IntegerType(), True),
+                StructField("shuffle_partitions", IntegerType(), True),
+                StructField("system_memory_percent", DoubleType(), True),
+                StructField("system_memory_available_gb", DoubleType(), True),
+                StructField("system_cpu_percent", DoubleType(), True),
+                StructField("gc_objects_count", LongType(), True),
+                StructField("gc_objects_growth", LongType(), True),
+                StructField("status", StringType(), True),
+                StructField("error_type", StringType(), True),
+                StructField("error_message", StringType(), True),
+                StructField("error_stack_trace", StringType(), True),
+                StructField("business_event_type", StringType(), True),
+                StructField(
+                    "business_event_data", MapType(StringType(), StringType()), True
+                ),
+                StructField("source_file_size_bytes", LongType(), True),
+                StructField("target_table", StringType(), True),
+                StructField("processing_batch_id", StringType(), True),
+                StructField("execution_plan_complexity", StringType(), True),
+                StructField("adaptive_query_enabled", BooleanType(), True),
+                StructField("broadcast_join_used", BooleanType(), True),
+                StructField("raw_log_line", StringType(), True),
+                StructField("parsed_json_data", StringType(), True),
+                StructField("parsed_at", TimestampType(), True),
+                StructField("parser_version", StringType(), True),
+                StructField("dagster_run_id", StringType(), True),
+                StructField("spark_partition_id", IntegerType(), True),
+                StructField("task_execution_id", LongType(), True),
+            ]
+        )
+
+        # Create DataFrame
+        df = spark_session.createDataFrame(logs, schema)
+        return df
+
+    def parse_all_logs(self) -> List[Dict[str, Any]]:
+        """Parse all available logs and return correlated results"""
+        print(f"🚀 Starting comprehensive log parsing from {self.spark_logs_dir}")
+
+        # Discover all log files
+        log_files = self.discover_log_files()
+
+        all_parsed_logs = []
+
+        # Parse event logs
+        if log_files.get("event_logs"):
+            event_logs = self.parse_event_logs(log_files["event_logs"])
+            all_parsed_logs.extend(event_logs)
+
+        # Parse hybrid logs (app logs and executor logs)
+        hybrid_log_files = log_files.get("app_logs", []) + log_files.get(
+            "executor_logs", []
+        )
+        if hybrid_log_files:
+            hybrid_logs = self.parse_hybrid_logs(hybrid_log_files)
+            all_parsed_logs.extend(hybrid_logs)
+
+        # Correlate logs by job_id
+        correlated_logs = self.correlate_logs_by_job_id(all_parsed_logs)
+
+        print(f"🎯 Parsing complete: {len(correlated_logs)} total log entries")
+        return correlated_logs
+
+    def get_parsing_summary(self, logs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Generate summary statistics from parsed logs"""
+        if not logs:
+            return {"total_logs": 0}
 
         summary = {
-            "total_log_files": sum(len(files) for files in log_files.values()),
-            "custom_metrics_count": len(executor_logs["custom_metrics"]),
-            "business_events_count": len(executor_logs["business_events"]),
-            "performance_metrics_count": len(executor_logs["performance_metrics"]),
-            "errors_count": len(executor_logs["errors"]),
-            "recent_logs": {
-                "custom_metrics": (
-                    executor_logs["custom_metrics"][-5:]
-                    if executor_logs["custom_metrics"]
-                    else []
+            "total_logs": len(logs),
+            "unique_job_ids": len(
+                set(log.get("spark_job_id") for log in logs if log.get("spark_job_id"))
+            ),
+            "log_sources": list(set(log.get("log_source") for log in logs)),
+            "log_types": list(set(log.get("log_type") for log in logs)),
+            "date_range": {
+                "earliest": builtins.min(
+                    log.get("log_timestamp", datetime.max) for log in logs
                 ),
-                "business_events": (
-                    executor_logs["business_events"][-5:]
-                    if executor_logs["business_events"]
-                    else []
-                ),
-                "performance_metrics": (
-                    executor_logs["performance_metrics"][-5:]
-                    if executor_logs["performance_metrics"]
-                    else []
-                ),
-                "errors": (
-                    executor_logs["errors"][-5:] if executor_logs["errors"] else []
+                "latest": builtins.max(
+                    log.get("log_timestamp", datetime.min) for log in logs
                 ),
             },
+            "error_count": len(
+                [log for log in logs if log.get("log_level") == "error"]
+            ),
+            "performance_issues": len(
+                [log for log in logs if log.get("data_skew_ratio", 0) > 5]
+            ),
         }
 
         return summary
-
-
-def print_header(title):
-    """Print a formatted header"""
-    print(f"\n{Colors.HEADER}{Colors.BOLD}{'='*60}")
-    print(f"  {title}")
-    print(f"{'='*60}{Colors.ENDC}")
-
-
-def print_section(title):
-    """Print a formatted section header"""
-    print(f"\n{Colors.OKBLUE}{Colors.BOLD}📊 {title}{Colors.ENDC}")
-    print(f"{Colors.OKBLUE}{'-'*50}{Colors.ENDC}")
-
-
-def print_metric(label, value, unit="", is_good=True, is_warning=False):
-    """Print a formatted metric"""
-    color = (
-        Colors.OKGREEN if is_good else (Colors.WARNING if is_warning else Colors.FAIL)
-    )
-    print(f"  {label}: {color}{value}{unit}{Colors.ENDC}")
-
-
-def format_duration(ms):
-    """Format duration in human readable format"""
-    if ms < 1000:
-        return f"{ms:.0f}ms"
-    elif ms < 60000:
-        return f"{ms/1000:.1f}s"
-    else:
-        return f"{ms/60000:.1f}min"
-
-
-def format_bytes(bytes_val):
-    """Format bytes in human readable format"""
-    if bytes_val < 1024:
-        return f"{bytes_val}B"
-    elif bytes_val < 1024 * 1024:
-        return f"{bytes_val/1024:.1f}KB"
-    elif bytes_val < 1024 * 1024 * 1024:
-        return f"{bytes_val/(1024*1024):.1f}MB"
-    else:
-        return f"{bytes_val/(1024*1024*1024):.1f}GB"
-
-
-def display_hybrid_logs_summary(retriever: HybridLogRetriever):
-    """Display summary of HybridLogger output"""
-    summary = retriever.get_hybrid_logs_summary()
-
-    print_header("HYBRID LOGGER SUMMARY")
-
-    print(f"  📁 Total log files found: {summary['total_log_files']}")
-    print(f"  📊 Custom metrics: {summary['custom_metrics_count']}")
-    print(f"  📋 Business events: {summary['business_events_count']}")
-    print(f"  ⚡ Performance metrics: {summary['performance_metrics_count']}")
-    print(f"  ❌ Errors: {summary['errors_count']}")
-
-    # Display recent logs
-    if summary["recent_logs"]["custom_metrics"]:
-        print_section("RECENT CUSTOM METRICS")
-        for log in summary["recent_logs"]["custom_metrics"]:
-            data = log["data"]
-            print(
-                f"  📊 {data.get('Operation', 'Unknown')} - {data.get('Job Group', 'Unknown')}"
-            )
-            if "Metrics" in data:
-                metrics = data["Metrics"]
-                if "data_skew_ratio" in metrics:
-                    skew = metrics["data_skew_ratio"]
-                    if skew > 10:
-                        print(
-                            f"    Data Skew: {Colors.FAIL}🚨 {skew:.1f}x (SEVERE){Colors.ENDC}"
-                        )
-                    elif skew > 5:
-                        print(
-                            f"    Data Skew: {Colors.WARNING}⚠️  {skew:.1f}x (HIGH){Colors.ENDC}"
-                        )
-                    else:
-                        print(
-                            f"    Data Skew: {Colors.OKGREEN}✅ {skew:.1f}x (LOW){Colors.ENDC}"
-                        )
-
-    if summary["recent_logs"]["business_events"]:
-        print_section("RECENT BUSINESS EVENTS")
-        for log in summary["recent_logs"]["business_events"]:
-            data = log["data"]
-            print(
-                f"  📋 {data.get('event_type', 'Unknown')} - {data.get('job_id', 'Unknown')}"
-            )
-
-    if summary["recent_logs"]["performance_metrics"]:
-        print_section("RECENT PERFORMANCE METRICS")
-        for log in summary["recent_logs"]["performance_metrics"]:
-            data = log["data"]
-            operation = data.get("operation", "Unknown")
-            exec_time = data.get("execution_time_ms", 0)
-            if exec_time > 1000:
-                print(
-                    f"  ⚡ {operation}: {Colors.FAIL}🚨 {exec_time:.0f}ms (SLOW){Colors.ENDC}"
-                )
-            elif exec_time > 500:
-                print(
-                    f"  ⚡ {operation}: {Colors.WARNING}⚠️  {exec_time:.0f}ms (MODERATE){Colors.ENDC}"
-                )
-            else:
-                print(
-                    f"  ⚡ {operation}: {Colors.OKGREEN}✅ {exec_time:.0f}ms (FAST){Colors.ENDC}"
-                )
-
-    if summary["recent_logs"]["errors"]:
-        print_section("RECENT ERRORS")
-        for log in summary["recent_logs"]["errors"]:
-            data = log["data"]
-            print(
-                f"  ❌ {data.get('error_type', 'Unknown')}: {data.get('error_message', 'Unknown')}"
-            )
-
-
-def parse_spark_logs(log_file_path, include_hybrid_logs=True):
-    """Parse Spark event logs and extract key metrics"""
-
-    print_header("SPARK PERFORMANCE ANALYSIS")
-    print(f"📁 Analyzing log file: {log_file_path}")
-
-    # Initialize hybrid log retriever if requested
-    hybrid_retriever = None
-    if include_hybrid_logs:
-        hybrid_retriever = HybridLogRetriever()
-        display_hybrid_logs_summary(hybrid_retriever)
-
-    # Metrics storage
-    jobs = {}
-    stages = {}
-    tasks = defaultdict(list)
-    shuffle_metrics = defaultdict(dict)
-    custom_metrics = {}  # Store custom metrics from our application
-
-    # Summary statistics
-    total_jobs = 0
-    total_duration = 0
-    total_shuffle_write = 0
-    total_shuffle_read = 0
-    issues_found = []
-
-    try:
-        with open(log_file_path, "r") as f:
-            for line_num, line in enumerate(f, 1):
-                try:
-                    # Check for custom metrics lines first (HybridLogger format)
-                    if line.strip().startswith("CUSTOM_METRICS:"):
-                        custom_metrics_json = line.strip().replace(
-                            "CUSTOM_METRICS: ", ""
-                        )
-                        custom_event = json.loads(custom_metrics_json)
-
-                        job_group = custom_event.get("Job Group")
-                        operation = custom_event.get("Operation")
-                        metrics = custom_event.get("Metrics", {})
-
-                        if job_group not in custom_metrics:
-                            custom_metrics[job_group] = {}
-                        custom_metrics[job_group][operation] = metrics
-                        continue
-
-                    elif line.strip().startswith("CUSTOM_COMPLETION:"):
-                        completion_json = line.strip().replace(
-                            "CUSTOM_COMPLETION: ", ""
-                        )
-                        completion_event = json.loads(completion_json)
-
-                        job_group = completion_event.get("Job Group")
-                        operation = completion_event.get("Operation")
-                        execution_time = completion_event.get("Execution Time", 0)
-                        result_count = completion_event.get("Result Count", 0)
-
-                        if (
-                            job_group in custom_metrics
-                            and operation in custom_metrics[job_group]
-                        ):
-                            custom_metrics[job_group][operation].update(
-                                {
-                                    "execution_time": execution_time,
-                                    "result_count": result_count,
-                                }
-                            )
-                        continue
-
-                    # Parse standard Spark events
-                    event = json.loads(line.strip())
-                    event_type = event.get("Event", "")
-
-                    # Parse different event types
-                    if event_type == "SparkListenerJobStart":
-                        job_id = event.get("Job ID")
-                        jobs[job_id] = {
-                            "start_time": event.get("Submission Time"),
-                            "stages": [
-                                stage["Stage ID"]
-                                for stage in event.get("Stage Infos", [])
-                            ],
-                            "description": event.get("Properties", {}).get(
-                                "spark.job.description", "Unknown"
-                            ),
-                            "group_id": event.get("Properties", {}).get(
-                                "spark.jobGroup.id", "Unknown"
-                            ),
-                        }
-                        total_jobs += 1
-
-                    elif event_type == "SparkListenerJobEnd":
-                        job_id = event.get("Job ID")
-                        if job_id in jobs:
-                            jobs[job_id]["end_time"] = event.get("Completion Time")
-                            jobs[job_id]["result"] = event.get("Job Result", {}).get(
-                                "Result"
-                            )
-
-                    elif event_type == "SparkListenerStageCompleted":
-                        stage_info = event.get("Stage Info", {})
-                        stage_id = stage_info.get("Stage ID")
-                        stages[stage_id] = {
-                            "name": stage_info.get("Stage Name"),
-                            "completion_time": stage_info.get("Completion Time"),
-                            "submission_time": stage_info.get("Submission Time"),
-                            "num_tasks": stage_info.get("Number of Tasks"),
-                            "accumulables": stage_info.get("Accumulables", []),
-                        }
-
-                        # Extract shuffle metrics from accumulables
-                        for acc in stage_info.get("Accumulables", []):
-                            name = acc.get("Name", "")
-                            value = acc.get("Value", 0)
-
-                            # Convert value to int if it's a string
-                            try:
-                                if isinstance(value, str):
-                                    value = int(value)
-                                else:
-                                    value = int(value)
-                            except (ValueError, TypeError):
-                                value = 0
-
-                            if "shuffle" in name.lower():
-                                shuffle_metrics[stage_id][name] = value
-
-                    elif event_type == "SparkListenerTaskEnd":
-                        task_info = event.get("Task Info", {})
-                        stage_id = event.get("Stage ID")
-                        task_id = task_info.get("Task ID")
-
-                        # Extract task metrics
-                        task_metrics = {
-                            "task_id": task_id,
-                            "executor_id": task_info.get("Executor ID"),
-                            "duration": task_info.get("Finish Time", 0)
-                            - task_info.get("Launch Time", 0),
-                            "shuffle_read": 0,
-                            "shuffle_write": 0,
-                            "memory_spilled": 0,
-                            "disk_spilled": 0,
-                        }
-
-                        # Extract shuffle and spill metrics from accumulables
-                        for acc in task_info.get("Accumulables", []):
-                            name = acc.get("Name", "")
-                            value = acc.get("Value", 0)
-
-                            # Convert value to int if it's a string
-                            try:
-                                if isinstance(value, str):
-                                    value = int(value)
-                                else:
-                                    value = int(value)
-                            except (ValueError, TypeError):
-                                value = 0
-
-                            if "shuffle.read" in name.lower():
-                                task_metrics["shuffle_read"] += value
-                            elif "shuffle.write" in name.lower():
-                                task_metrics["shuffle_write"] += value
-                            elif "memory.bytes.spilled" in name.lower():
-                                task_metrics["memory_spilled"] = value
-                            elif "disk.bytes.spilled" in name.lower():
-                                task_metrics["disk_spilled"] = value
-
-                        tasks[stage_id].append(task_metrics)
-
-                except json.JSONDecodeError:
-                    continue  # Skip malformed lines
-                except Exception as e:
-                    print(f"Error parsing line {line_num}: {e}")
-                    continue
-
-        # Calculate summary statistics
-        for job_id, job_info in jobs.items():
-            if "end_time" in job_info and "start_time" in job_info:
-                duration = job_info["end_time"] - job_info["start_time"]
-                total_duration += duration
-
-        # Analyze the parsed data
-        analyze_jobs_human_readable(
-            jobs, stages, shuffle_metrics, tasks, issues_found, custom_metrics
-        )
-
-        # Print summary
-        print_summary(total_jobs, total_duration, issues_found)
-
-        # Display custom metrics from logs
-        display_custom_metrics_from_logs(custom_metrics)
-
-    except FileNotFoundError:
-        print(f"{Colors.FAIL}❌ Log file not found: {log_file_path}{Colors.ENDC}")
-        print("Available log files:")
-        print("docker exec spark-master ls -la /opt/bitnami/spark/logs/ | grep app-")
-    except Exception as e:
-        print(f"{Colors.FAIL}❌ Error reading log file: {e}{Colors.ENDC}")
-        import traceback
-
-        traceback.print_exc()
-
-
-def display_custom_metrics_from_logs(custom_metrics):
-    """Display custom metrics found in the Spark logs"""
-    if not custom_metrics:
-        print(
-            f"\n  {Colors.WARNING}📋 No custom metrics found in Spark logs{Colors.ENDC}"
-        )
-        print(f"    Custom metrics are now integrated into Spark logs during execution")
-        print(f"    Use HybridLogger for better performance and structured logging")
-        return
-
-    print_header("CUSTOM METRICS FROM SPARK LOGS")
-
-    for job_group, operations in custom_metrics.items():
-        print(f"\n  {Colors.OKBLUE}{Colors.BOLD}📊 {job_group.upper()}:{Colors.ENDC}")
-
-        for operation, data in operations.items():
-            print(f"\n    {Colors.OKCYAN}🔧 {operation}:{Colors.ENDC}")
-
-            # Data skew analysis
-            if "data_skew_ratio" in data and data["data_skew_ratio"] > 0:
-                skew_ratio = data["data_skew_ratio"]
-                if skew_ratio > 10:
-                    print(
-                        f"      📈 Data Skew: {Colors.FAIL}🚨 {skew_ratio:.1f}x (SEVERE){Colors.ENDC}"
-                    )
-                elif skew_ratio > 5:
-                    print(
-                        f"      📈 Data Skew: {Colors.WARNING}⚠️  {skew_ratio:.1f}x (HIGH){Colors.ENDC}"
-                    )
-                else:
-                    print(
-                        f"      📈 Data Skew: {Colors.OKGREEN}✅ {skew_ratio:.1f}x (LOW){Colors.ENDC}"
-                    )
-
-            # Data volume metrics
-            if "record_count" in data:
-                print(f"      📊 Records: {data['record_count']:,}")
-            if "unique_keys" in data:
-                print(f"      🔑 Unique Keys: {data['unique_keys']}")
-            if "max_key_frequency" in data:
-                print(f"      📈 Max Key Frequency: {data['max_key_frequency']}")
-
-            # Performance metrics
-            if "execution_time" in data:
-                exec_time = data["execution_time"]
-                if exec_time > 10:
-                    print(
-                        f"      ⏱️  Execution: {Colors.FAIL}🚨 {exec_time}s (SLOW){Colors.ENDC}"
-                    )
-                elif exec_time > 5:
-                    print(
-                        f"      ⏱️  Execution: {Colors.WARNING}⚠️  {exec_time}s (MODERATE){Colors.ENDC}"
-                    )
-                else:
-                    print(
-                        f"      ⏱️  Execution: {Colors.OKGREEN}✅ {exec_time}s (FAST){Colors.ENDC}"
-                    )
-
-            # Configuration metrics
-            if "shuffle_partitions" in data:
-                partitions = data["shuffle_partitions"]
-                if partitions > 1000:
-                    print(
-                        f"      🔧 Shuffle Partitions: {Colors.WARNING}⚠️  {partitions} (TOO MANY){Colors.ENDC}"
-                    )
-                elif partitions < 10:
-                    print(
-                        f"      🔧 Shuffle Partitions: {Colors.WARNING}⚠️  {partitions} (TOO FEW){Colors.ENDC}"
-                    )
-                else:
-                    print(
-                        f"      🔧 Shuffle Partitions: {Colors.OKGREEN}✅ {partitions}{Colors.ENDC}"
-                    )
-
-            if "execution_plan_complexity" in data:
-                complexity = data["execution_plan_complexity"]
-                if complexity == "high":
-                    print(
-                        f"      🧠 Plan Complexity: {Colors.WARNING}⚠️  {complexity.upper()}{Colors.ENDC}"
-                    )
-                else:
-                    print(
-                        f"      🧠 Plan Complexity: {Colors.OKGREEN}✅ {complexity.upper()}{Colors.ENDC}"
-                    )
-
-            # Memory metrics
-            if "executor_memory" in data:
-                print(f"      🖥️  Executor Memory: {data['executor_memory']}")
-            if "driver_memory" in data:
-                print(f"      🖥️  Driver Memory: {data['driver_memory']}")
-            if "memory_fraction" in data:
-                mem_frac = data["memory_fraction"]
-                if mem_frac < 0.5:
-                    print(
-                        f"      📊 Memory Fraction: {Colors.WARNING}⚠️  {mem_frac} (LOW){Colors.ENDC}"
-                    )
-                else:
-                    print(
-                        f"      📊 Memory Fraction: {Colors.OKGREEN}✅ {mem_frac}{Colors.ENDC}"
-                    )
-            if "storage_fraction" in data:
-                storage_frac = data["storage_fraction"]
-                if storage_frac < 0.3:
-                    print(
-                        f"      💾 Storage Fraction: {Colors.WARNING}⚠️  {storage_frac} (LOW){Colors.ENDC}"
-                    )
-                else:
-                    print(
-                        f"      💾 Storage Fraction: {Colors.OKGREEN}✅ {storage_frac}{Colors.ENDC}"
-                    )
-            if "estimated_memory_mb" in data:
-                est_mem = data["estimated_memory_mb"]
-                if est_mem > 1000:  # > 1GB
-                    print(
-                        f"      💾 Estimated Memory: {Colors.FAIL}🚨 {est_mem:.1f}MB (HIGH){Colors.ENDC}"
-                    )
-                elif est_mem > 500:  # > 500MB
-                    print(
-                        f"      💾 Estimated Memory: {Colors.WARNING}⚠️  {est_mem:.1f}MB (MODERATE){Colors.ENDC}"
-                    )
-                else:
-                    print(
-                        f"      💾 Estimated Memory: {Colors.OKGREEN}✅ {est_mem:.1f}MB{Colors.ENDC}"
-                    )
-
-
-def analyze_jobs_human_readable(
-    jobs, stages, shuffle_metrics, tasks, issues_found, custom_metrics=None
-):
-    """Analyze job performance in human-readable format with grouped stages and tasks"""
-    if custom_metrics is None:
-        custom_metrics = {}
-
-    print_section("JOB PERFORMANCE SUMMARY")
-
-    if not jobs:
-        print("  No jobs found in log file")
-        return
-
-    # Sort jobs by duration (longest first)
-    job_list = []
-    function_summary = {}  # Track function execution summary
-
-    for job_id, job_info in jobs.items():
-        if "end_time" in job_info and "start_time" in job_info:
-            duration = job_info["end_time"] - job_info["start_time"]
-            job_list.append((job_id, job_info, duration))
-
-    job_list.sort(key=lambda x: x[2], reverse=True)
-
-    print(f"  📈 Total Jobs: {len(job_list)}")
-
-    for i, (job_id, job_info, duration) in enumerate(job_list, 1):
-        print(f"\n  {Colors.HEADER}{Colors.BOLD}{'='*50}{Colors.ENDC}")
-        print(f"  {Colors.BOLD}Job #{i} (ID: {job_id}){Colors.ENDC}")
-        print(f"  {Colors.HEADER}{'='*50}{Colors.ENDC}")
-
-        # Duration analysis
-        duration_sec = duration / 1000
-        if duration_sec > 10:
-            print_metric("⏱️  Duration", format_duration(duration), "", False)
-            issues_found.append(
-                f"Job {job_id} took {format_duration(duration)} - very slow!"
-            )
-        elif duration_sec > 5:
-            print_metric("⏱️  Duration", format_duration(duration), "", True, True)
-            issues_found.append(
-                f"Job {job_id} took {format_duration(duration)} - could be optimized"
-            )
-        else:
-            print_metric("⏱️  Duration", format_duration(duration), "", True)
-
-        # Enhanced job details with function identification
-        description = job_info.get("description", "Unknown")
-        group_id = job_info.get("group_id", "Unknown")
-
-        # Extract function name and operation details from description
-        function_name = "Unknown"
-        operation_details = ""
-
-        if description != "Unknown":
-            if "() - " in description:
-                parts = description.split("() - ", 1)
-                function_name = parts[0] + "()"
-                operation_details = parts[1] if len(parts) > 1 else ""
-            elif "()" in description:
-                function_name = description.split("()")[0] + "()"
-                operation_details = (
-                    description.split("()", 1)[1] if "()" in description else ""
-                )
-
-            print(f"  🔧 Operation: {Colors.OKCYAN}{description}{Colors.ENDC}")
-            if operation_details:
-                print(f"  📋 Details: {Colors.OKCYAN}{operation_details}{Colors.ENDC}")
-        else:
-            print(f"  🔧 Operation: {Colors.WARNING}{description}{Colors.ENDC}")
-
-        # Display job group information and function mapping
-        if group_id != "Unknown":
-            print(f"  🏷️  Group: {Colors.OKCYAN}{group_id}{Colors.ENDC}")
-
-            # Map group IDs to function names for better identification
-            group_to_function = {
-                "data_generation": "generate_skewed_data()",
-                "data_skew_demo": "demonstrate_data_skew()",
-                "large_partitions_demo": "demonstrate_large_shuffle_partitions()",
-                "small_partitions_demo": "demonstrate_small_shuffle_partitions()",
-                "cartesian_demo": "demonstrate_cartesian_product()",
-                "join_strategies_demo": "demonstrate_join_strategies()",
-                "shuffle_join_demo": "demonstrate_join_strategies() - Shuffle Join",
-                "broadcast_join_demo": "demonstrate_join_strategies() - Broadcast Join",
-                "window_functions_demo": "demonstrate_window_shuffling()",
-                "repartitioning_demo": "demonstrate_repartitioning()",
-                "coalescing_demo": "demonstrate_coalescing()",
-                "bucketing_demo": "demonstrate_bucketing()",
-                "adaptive_query_demo": "demonstrate_adaptive_query_execution()",
-                "shuffling_issues_demo": "demonstrate_shuffling_issues()",
-            }
-
-            if group_id in group_to_function:
-                actual_function = group_to_function[group_id]
-                # Only show function if it's different from what we extracted from description
-                if function_name == "Unknown" or function_name != actual_function:
-                    print(
-                        f"  📝 Function: {Colors.OKBLUE}{actual_function}{Colors.ENDC}"
-                    )
-                function_name = (
-                    actual_function  # Use the mapped function name for summary
-                )
-
-                # Track function summary
-                if actual_function not in function_summary:
-                    function_summary[actual_function] = {
-                        "jobs": 0,
-                        "total_duration": 0,
-                        "job_ids": [],
-                    }
-                function_summary[actual_function]["jobs"] += 1
-                function_summary[actual_function]["total_duration"] += duration
-                function_summary[actual_function]["job_ids"].append(job_id)
-        else:
-            print(f"  🏷️  Group: {Colors.WARNING}No job group{Colors.ENDC}")
-            # If we have a function name from description, show it
-            if function_name != "Unknown":
-                print(f"  📝 Function: {Colors.OKBLUE}{function_name}{Colors.ENDC}")
-
-        result = job_info.get("result", "Unknown")
-        if result == "JobSucceeded":
-            print(f"  ✅ Status: {Colors.OKGREEN}{result}{Colors.ENDC}")
-        else:
-            print(f"  ❌ Status: {Colors.FAIL}{result}{Colors.ENDC}")
-            issues_found.append(f"Job {job_id} failed: {result}")
-
-        stages_count = len(job_info.get("stages", []))
-        print(f"  📊 Stages: {stages_count}")
-
-        # Show stages for this job
-        job_stages = job_info.get("stages", [])
-        if job_stages:
-            print(f"\n    {Colors.OKBLUE}📋 STAGES FOR JOB {job_id}:{Colors.ENDC}")
-            print(f"    Expected stages: {job_stages}")
-            print(f"    Available stages in log: {list(stages.keys())}")
-
-            for stage_id in job_stages:
-                if stage_id in stages:
-                    analyze_stage_for_job(
-                        stage_id, stages[stage_id], shuffle_metrics, tasks, issues_found
-                    )
-                else:
-                    print(
-                        f"\n      {Colors.WARNING}Stage {stage_id} - Not found in log data{Colors.ENDC}"
-                    )
-                    print(
-                        f"        This stage may have been skipped or failed to complete"
-                    )
-        else:
-            print(
-                f"\n    {Colors.WARNING}No stages found for Job {job_id}{Colors.ENDC}"
-            )
-
-        print(f"  {Colors.HEADER}{'='*50}{Colors.ENDC}")
-
-    # Print function execution summary
-    print_function_summary(function_summary)
-
-
-def analyze_stage_for_job(stage_id, stage_info, shuffle_metrics, tasks, issues_found):
-    """Analyze a specific stage within a job context"""
-    print(f"\n      {Colors.BOLD}Stage {stage_id}{Colors.ENDC}")
-
-    # Duration analysis - handle missing timing data gracefully
-    if "completion_time" in stage_info and "submission_time" in stage_info:
-        duration = stage_info["completion_time"] - stage_info["submission_time"]
-        duration_sec = duration / 1000
-
-        if duration_sec > 5:
-            print(
-                f"        ⏱️  Duration: {Colors.FAIL}{format_duration(duration)}{Colors.ENDC}"
-            )
-        elif duration_sec > 2:
-            print(
-                f"        ⏱️  Duration: {Colors.WARNING}{format_duration(duration)}{Colors.ENDC}"
-            )
-        else:
-            print(
-                f"        ⏱️  Duration: {Colors.OKGREEN}{format_duration(duration)}{Colors.ENDC}"
-            )
-    else:
-        print(
-            f"        ⏱️  Duration: {Colors.WARNING}Incomplete timing data{Colors.ENDC}"
-        )
-
-    # Stage details
-    name = stage_info.get("name", "Unknown")
-    print(f"        🔧 Operation: {Colors.OKCYAN}{name}{Colors.ENDC}")
-
-    num_tasks = stage_info.get("num_tasks", 0)
-    print(f"        📊 Tasks: {num_tasks}")
-
-    # Shuffle metrics for this stage
-    stage_shuffle = shuffle_metrics.get(stage_id, {})
-    if stage_shuffle:
-        print(f"        🔄 Shuffle Activity:")
-
-        # Key metrics to focus on for performance analysis
-        key_metrics = {
-            "shuffle bytes written": "Shuffle Write Size",
-            "shuffle records written": "Shuffle Write Records",
-            "shuffle write time": "Shuffle Write Time (ns)",
-            "internal.metrics.shuffle.read.remoteBytesRead": "Shuffle Read Size",
-            "internal.metrics.shuffle.read.recordsRead": "Shuffle Read Records",
-            "internal.metrics.shuffle.read.fetchWaitTime": "Shuffle Read Wait Time",
-            "internal.metrics.shuffle.read.remoteBlocksFetched": "Remote Blocks Fetched",
-            "internal.metrics.shuffle.read.localBlocksFetched": "Local Blocks Fetched",
-        }
-
-        shuffle_write_bytes = 0
-        shuffle_read_bytes = 0
-        shuffle_write_time = 0
-        shuffle_read_wait = 0
-
-        for metric, value in stage_shuffle.items():
-            if metric in key_metrics:
-                display_name = key_metrics[metric]
-
-                if "bytes" in metric.lower():
-                    formatted_value = format_bytes(value)
-                    if value > 10 * 1024 * 1024:  # > 10MB
-                        print(
-                            f"          {display_name}: {Colors.FAIL}🚨 {formatted_value} (EXPENSIVE!){Colors.ENDC}"
-                        )
-                        issues_found.append(
-                            f"Stage {stage_id} has very high shuffle: {formatted_value}"
-                        )
-                    elif value > 1024 * 1024:  # > 1MB
-                        print(
-                            f"          {display_name}: {Colors.WARNING}⚠️  {formatted_value} (HIGH){Colors.ENDC}"
-                        )
-                        issues_found.append(
-                            f"Stage {stage_id} has high shuffle: {formatted_value}"
-                        )
-                    else:
-                        print(
-                            f"          {display_name}: {Colors.OKGREEN}✅ {formatted_value}{Colors.ENDC}"
-                        )
-
-                    # Track total bytes for summary
-                    if "write" in metric:
-                        shuffle_write_bytes = value
-                    elif "read" in metric:
-                        shuffle_read_bytes = value
-
-                elif "time" in metric.lower() or "wait" in metric.lower():
-                    if value > 100000000:  # > 100ms in nanoseconds
-                        print(
-                            f"          {display_name}: {Colors.FAIL}🚨 {value:,}ns (SLOW!){Colors.ENDC}"
-                        )
-                        issues_found.append(
-                            f"Stage {stage_id} has slow shuffle: {value:,}ns"
-                        )
-                    elif value > 10000000:  # > 10ms
-                        print(
-                            f"          {display_name}: {Colors.WARNING}⚠️  {value:,}ns (SLOW){Colors.ENDC}"
-                        )
-                    else:
-                        print(
-                            f"          {display_name}: {Colors.OKGREEN}✅ {value:,}ns{Colors.ENDC}"
-                        )
-
-                    # Track timing for summary
-                    if "write" in metric:
-                        shuffle_write_time = value
-                    elif "wait" in metric:
-                        shuffle_read_wait = value
-
-                elif "blocks" in metric.lower():
-                    if value > 10:
-                        print(
-                            f"          {display_name}: {Colors.WARNING}⚠️  {value} blocks{Colors.ENDC}"
-                        )
-                    else:
-                        print(
-                            f"          {display_name}: {Colors.OKGREEN}✅ {value} blocks{Colors.ENDC}"
-                        )
-
-                else:
-                    print(f"          {display_name}: {value}")
-
-        # Show shuffle performance summary
-        if shuffle_write_bytes > 0 or shuffle_read_bytes > 0:
-            print(f"\n          📊 Shuffle Performance Summary:")
-            if shuffle_write_bytes > 0:
-                write_mb = shuffle_write_bytes / (1024 * 1024)
-                if write_mb > 10:
-                    print(
-                        f"            📤 Write: {Colors.FAIL}🚨 {write_mb:.1f}MB (EXPENSIVE!){Colors.ENDC}"
-                    )
-                elif write_mb > 1:
-                    print(
-                        f"            📤 Write: {Colors.WARNING}⚠️  {write_mb:.1f}MB (HIGH){Colors.ENDC}"
-                    )
-                else:
-                    print(
-                        f"            📤 Write: {Colors.OKGREEN}✅ {write_mb:.1f}MB{Colors.ENDC}"
-                    )
-
-            if shuffle_read_bytes > 0:
-                read_mb = shuffle_read_bytes / (1024 * 1024)
-                if read_mb > 10:
-                    print(
-                        f"            📥 Read: {Colors.FAIL}🚨 {read_mb:.1f}MB (EXPENSIVE!){Colors.ENDC}"
-                    )
-                elif read_mb > 1:
-                    print(
-                        f"            📥 Read: {Colors.WARNING}⚠️  {read_mb:.1f}MB (HIGH){Colors.ENDC}"
-                    )
-                else:
-                    print(
-                        f"            📥 Read: {Colors.OKGREEN}✅ {read_mb:.1f}MB{Colors.ENDC}"
-                    )
-
-            if shuffle_write_time > 100000000:  # > 100ms
-                print(
-                    f"            ⏱️  Write Time: {Colors.FAIL}🚨 {shuffle_write_time/1000000:.1f}ms (SLOW!){Colors.ENDC}"
-                )
-            elif shuffle_write_time > 10000000:  # > 10ms
-                print(
-                    f"            ⏱️  Write Time: {Colors.WARNING}⚠️  {shuffle_write_time/1000000:.1f}ms{Colors.ENDC}"
-                )
-
-            if shuffle_read_wait > 100000000:  # > 100ms
-                print(
-                    f"            ⏱️  Read Wait: {Colors.FAIL}🚨 {shuffle_read_wait/1000000:.1f}ms (SLOW!){Colors.ENDC}"
-                )
-            elif shuffle_read_wait > 10000000:  # > 10ms
-                print(
-                    f"            ⏱️  Read Wait: {Colors.WARNING}⚠️  {shuffle_read_wait/1000000:.1f}ms{Colors.ENDC}"
-                )
-    else:
-        print(f"        🔄 Shuffle Activity: {Colors.OKGREEN}None{Colors.ENDC}")
-
-    # Show tasks for this stage
-    if stage_id in tasks and tasks[stage_id]:
-        print(f"\n          {Colors.OKCYAN}📋 TASKS FOR STAGE {stage_id}:{Colors.ENDC}")
-        analyze_tasks_for_stage(stage_id, tasks[stage_id], issues_found)
-    else:
-        print(
-            f"          {Colors.WARNING}No task data available for Stage {stage_id}{Colors.ENDC}"
-        )
-
-
-def analyze_tasks_for_stage(stage_id, stage_tasks, issues_found):
-    """Analyze tasks for a specific stage"""
-    if not stage_tasks:
-        return
-
-    # Calculate statistics
-    durations = [t["duration"] for t in stage_tasks]
-    shuffle_reads = [t["shuffle_read"] for t in stage_tasks]
-    shuffle_writes = [t["shuffle_write"] for t in stage_tasks]
-
-    # Duration analysis
-    avg_duration = sum(durations) / len(durations)
-    max_duration = max(durations)
-    min_duration = min(durations)
-
-    print(f"            📊 Task Count: {len(stage_tasks)}")
-    print(f"            ⏱️  Avg Duration: {format_duration(avg_duration)}")
-    print(f"            ⏱️  Max Duration: {format_duration(max_duration)}")
-    print(f"            ⏱️  Min Duration: {format_duration(min_duration)}")
-
-    # Check for skew
-    if len(durations) > 1:
-        duration_skew = max_duration / avg_duration
-        if duration_skew > 3:
-            print(
-                f"            {Colors.FAIL}⚠️  SEVERE DURATION SKEW: {duration_skew:.1f}x{Colors.ENDC}"
-            )
-            issues_found.append(
-                f"Stage {stage_id} has severe task skew: {duration_skew:.1f}x"
-            )
-        elif duration_skew > 2:
-            print(
-                f"            {Colors.WARNING}⚠️  MODERATE DURATION SKEW: {duration_skew:.1f}x{Colors.ENDC}"
-            )
-            issues_found.append(
-                f"Stage {stage_id} has moderate task skew: {duration_skew:.1f}x"
-            )
-
-    # Shuffle analysis
-    total_shuffle_read = sum(shuffle_reads)
-    total_shuffle_write = sum(shuffle_writes)
-
-    if total_shuffle_read > 0:
-        print(f"            📥 Total Shuffle Read: {format_bytes(total_shuffle_read)}")
-    if total_shuffle_write > 0:
-        print(
-            f"            📤 Total Shuffle Write: {format_bytes(total_shuffle_write)}"
-        )
-
-    # Check for spills
-    spills = [
-        t for t in stage_tasks if t["memory_spilled"] > 0 or t["disk_spilled"] > 0
-    ]
-    if spills:
-        print(
-            f"            {Colors.FAIL}⚠️  MEMORY SPILLS: {len(spills)} tasks spilled{Colors.ENDC}"
-        )
-        issues_found.append(
-            f"Stage {stage_id} has {len(spills)} tasks with memory spills"
-        )
-
-
-def print_summary(total_jobs, total_duration, issues_found):
-    """Print a summary of the analysis"""
-    print_header("ANALYSIS SUMMARY")
-
-    print(f"  📊 Total Jobs Analyzed: {total_jobs}")
-    print(f"  ⏱️  Total Execution Time: {format_duration(total_duration)}")
-
-    # Group jobs by function for better overview
-    print(f"\n  {Colors.OKBLUE}📋 FUNCTION EXECUTION SUMMARY:{Colors.ENDC}")
-
-    # This will be populated by the job analysis
-    function_summary = {}
-
-    if issues_found:
-        print(f"\n  {Colors.FAIL}🚨 ISSUES FOUND ({len(issues_found)}):{Colors.ENDC}")
-        for i, issue in enumerate(issues_found, 1):
-            print(f"    {i}. {issue}")
-
-        print(f"\n  {Colors.WARNING}💡 RECOMMENDATIONS:{Colors.ENDC}")
-        print("    • Check Spark Web UI for detailed metrics")
-        print("    • Consider repartitioning for skewed data")
-        print("    • Optimize shuffle partitions")
-        print("    • Use broadcast joins for small tables")
-        print("    • Monitor memory usage and spills")
-    else:
-        print(f"\n  {Colors.OKGREEN}✅ No major issues detected!{Colors.ENDC}")
-        print("    Your Spark job appears to be running efficiently.")
-
-
-def print_function_summary(function_summary):
-    """Print function execution summary"""
-    if not function_summary:
-        return
-
-    print(
-        f"\n  {Colors.OKBLUE}{Colors.BOLD}📋 FUNCTION EXECUTION SUMMARY:{Colors.ENDC}"
-    )
-    print(f"  {Colors.OKBLUE}{'-'*50}{Colors.ENDC}")
-
-    # Sort functions by total duration (longest first)
-    sorted_functions = sorted(
-        function_summary.items(), key=lambda x: x[1]["total_duration"], reverse=True
-    )
-
-    for function, summary in sorted_functions:
-        duration_sec = summary["total_duration"] / 1000
-
-        # Color code based on performance
-        if duration_sec > 10:
-            duration_color = Colors.FAIL
-            performance_indicator = "🚨 SLOW"
-        elif duration_sec > 5:
-            duration_color = Colors.WARNING
-            performance_indicator = "⚠️  MODERATE"
-        else:
-            duration_color = Colors.OKGREEN
-            performance_indicator = "✅ FAST"
-
-        print(f"  {Colors.OKBLUE}{Colors.BOLD}{function}:{Colors.ENDC}")
-        print(f"    📊 Jobs: {summary['jobs']}")
-        print(
-            f"    ⏱️  Total Time: {duration_color}{format_duration(summary['total_duration'])} {performance_indicator}{Colors.ENDC}"
-        )
-        print(f"    📋 Job IDs: {', '.join(map(str, summary['job_ids']))}")
-        print()
-
-
-def main():
-    """Main function"""
-    parser = argparse.ArgumentParser(
-        description="Parse a Spark event log file for shuffling metrics and performance data. Enhanced to work with HybridLogger."
-    )
-    parser.add_argument(
-        "--file-path",
-        dest="file_path",
-        help="Path to the Spark event log file to parse",
-    )
-    parser.add_argument(
-        "log_file",
-        nargs="?",
-        help="(Optional) Path to the Spark event log file (positional)",
-    )
-    parser.add_argument(
-        "--no-hybrid-logs",
-        action="store_true",
-        help="Disable hybrid logging analysis (only parse Spark event logs)",
-    )
-    parser.add_argument(
-        "--hybrid-only",
-        action="store_true",
-        help="Only analyze hybrid logs (skip Spark event log parsing)",
-    )
-    parser.add_argument(
-        "--logs-dir",
-        default="./spark-logs",
-        help="Directory containing Spark logs (default: ./spark-logs)",
-    )
-    args = parser.parse_args()
-
-    # Priority: positional > --file-path > default
-    log_file = args.log_file or args.file_path
-
-    # Handle hybrid-only mode
-    if args.hybrid_only:
-        print_header("HYBRID LOGGER ANALYSIS ONLY")
-        retriever = HybridLogRetriever(args.logs_dir)
-        display_hybrid_logs_summary(retriever)
-        return
-
-    # Handle regular parsing with optional hybrid logs
-    if not log_file:
-        print(
-            "Error: You must specify a log file path with --file-path or as a positional argument."
-        )
-        print("\nAvailable options:")
-        print("  --hybrid-only: Analyze only hybrid logs (no Spark event log required)")
-        print("  --no-hybrid-logs: Disable hybrid logging analysis")
-        print("  --logs-dir: Specify logs directory (default: ./spark-logs)")
-        parser.print_help()
-        sys.exit(1)
-
-    # Parse with hybrid logs enabled by default (unless --no-hybrid-logs is specified)
-    include_hybrid_logs = not args.no_hybrid_logs
-    parse_spark_logs(log_file, include_hybrid_logs=include_hybrid_logs)
-
-
-if __name__ == "__main__":
-    main()

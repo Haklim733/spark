@@ -11,7 +11,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql.types import DoubleType, TimestampType
 from pyspark.sql.functions import lit, current_timestamp
 from src.utils.session import create_spark_session, SparkVersion
-from src.utils.logger import HybridLogger
+from src.utils.logger import Logger
 from src.utils.metrics import ErrorCode, Operation, OperationStatus
 from src.utils.ingest import (
     InsertMode,
@@ -30,6 +30,8 @@ def main(
     namespace: str,
     table_name: str,
     file_path_pattern: str,
+    app_name: str,
+    job_id: str,
     limit: Optional[int] = None,
     spark_session: Optional[SparkSession] = None,
 ):
@@ -51,10 +53,9 @@ def main(
         job_id = generate_job_id()
         job_start_time = time.time()
 
-        with HybridLogger(
+        with Logger(
             spark=spark,
             app_name=app_name,
-            manage_spark=False,
         ) as logger:
 
             print(f"⚙️ Starting system data processing...")
@@ -107,21 +108,21 @@ def main(
                     namespace=namespace,
                     table_name=table_name,
                     data=processed_df,
-                    hybrid_logger=logger,
+                    logger=logger,
                     mode=InsertMode.OVERWRITE,
                 )
 
                 job_metrics = calculate_job_metrics(
                     insert_results=insert_results,
                     job_start_time=job_start_time,
-                    hybrid_logger=logger,
+                    logger=logger,
                     files_count=file_count,  # Number of system files
                     records_count=files_df.count(),  # Number of records in those files
                 )
 
                 print(f"✅ System data processing completed successfully")
                 print(
-                    f"📊 Job metrics: {job_metrics['job_status']} - {job_metrics['records_inserted']} records"
+                    f" Job metrics: {job_metrics['job_status']} - {job_metrics['records_inserted']} records"
                 )
 
                 # Return job metrics for potential Dagster asset dependency
@@ -167,8 +168,12 @@ def main(
 
 
 if __name__ == "__main__":
+    app_name = Path(__file__).stem
+    job_id = generate_job_id(app_name)
     main(
         namespace="energy",
         table_name="pv_system",
         file_path_pattern="s3a://raw/system/*.parquet",
+        app_name=app_name,
+        job_id=job_id,
     )

@@ -100,9 +100,9 @@ class TestSparkConnectMinIO:
         # List files in the data bucket
         try:
             # Try to list files in the data bucket
-            files_df = spark_connect_minio_session.read.text("s3a://raw/")
+            files_df = spark_connect_minio_session.read.text("s3a://raw/site/")
             file_count = files_df.count()
-            print(f"✅ Successfully listed files in s3a://raw/ bucket")
+            print(f"✅ Successfully listed files in s3a://raw/site/ bucket")
             print(f"   Found {file_count} files/objects")
         except Exception as e:
             print(f"⚠️  Could not list files in s3a://raw/ bucket: {e}")

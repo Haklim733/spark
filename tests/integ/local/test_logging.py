@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
 """
-Local integration test for HybridLogger app-specific logging fix
+Local integration test for Logger app-specific logging fix
 """
 
 import os
 import time
-import json
-import pytest
-from src.utils.logger import HybridLogger
+from src.utils.logger import Logger
 from src.utils.session import create_spark_session, SparkVersion
 
 
-def test_hybrid_logger_app_specific_logging():
-    """Test that HybridLogger writes to app-specific directories"""
+def test_logger_app_specific_logging():
+    """Test that Logger writes to app-specific directories"""
 
-    print("🔗 Testing HybridLogger app-specific logging...")
+    print("🔗 Testing Logger app-specific logging...")
 
-    app_name = "test_logging::test_hybrid_logger_local"
+    app_name = "test_logging::test_logger_local"
 
     try:
         # Test 1: Create Spark session
@@ -29,10 +27,10 @@ def test_hybrid_logger_app_specific_logging():
             return False
         print("✅ Spark session created successfully")
 
-        # Test 2: Create HybridLogger
-        print("📋 Creating HybridLogger...")
-        logger = HybridLogger(spark=spark, app_name=app_name, manage_spark=False)
-        print("✅ HybridLogger created successfully")
+        # Test 2: Create Logger
+        print("📋 Creating Logger...")
+        logger = Logger(spark=spark, app_name=app_name, manage_spark=False)
+        print("✅ Logger created successfully")
 
         # Test 3: Test logging functionality
         print("📋 Testing logging operations...")
@@ -92,7 +90,6 @@ def test_hybrid_logger_app_specific_logging():
             # Check for specific log files
             expected_files = [
                 f"{app_name}-application.log",
-                f"{app_name}-hybrid-observability.log",
             ]
 
             log_files_found = 0
@@ -191,21 +188,21 @@ def test_hybrid_logger_app_specific_logging():
         return True
 
     except Exception as e:
-        print(f"❌ Error testing HybridLogger: {e}")
+        print(f"❌ Error testing Logger: {e}")
         import traceback
 
         traceback.print_exc()
         return False
 
 
-def test_hybrid_logger_without_spark():
-    """Test HybridLogger without Spark session (fallback mode)"""
+def test_logger_without_spark():
+    """Test Logger without Spark session (fallback mode)"""
 
-    print("🔗 Testing HybridLogger without Spark session...")
+    print("🔗 Testing Logger without Spark session...")
 
     try:
-        # Create HybridLogger without Spark
-        logger = HybridLogger(spark=None, app_name="test_no_spark", manage_spark=False)
+        # Create Logger without Spark
+        logger = Logger(spark=None, app_name="test_no_spark", manage_spark=False)
 
         # Test logging operations
         logger.log_performance("test_operation", {"metric": 123})
@@ -223,23 +220,23 @@ def test_hybrid_logger_without_spark():
         return True
 
     except Exception as e:
-        print(f"❌ Error testing HybridLogger without Spark: {e}")
+        print(f"❌ Error testing Logger without Spark: {e}")
         import traceback
 
         traceback.print_exc()
         return False
 
 
-def test_hybrid_logger_managed_spark():
-    """Test HybridLogger with managed Spark session"""
+def test_logger_managed_spark():
+    """Test Logger with managed Spark session"""
 
-    print("🔗 Testing HybridLogger with managed Spark session...")
+    print("🔗 Testing Logger with managed Spark session...")
 
     app_name = "test_managed_spark"
 
     try:
-        # Create HybridLogger with managed Spark
-        logger = HybridLogger(
+        # Create Logger with managed Spark
+        logger = Logger(
             app_name=app_name,
             manage_spark=True,
             spark_version=SparkVersion.SPARK_CONNECT_3_5,
@@ -272,15 +269,8 @@ def test_hybrid_logger_managed_spark():
         return True
 
     except Exception as e:
-        print(f"❌ Error testing HybridLogger with managed Spark: {e}")
+        print(f"❌ Error testing Logger with managed Spark: {e}")
         import traceback
 
         traceback.print_exc()
         return False
-
-
-if __name__ == "__main__":
-    # Run all tests
-    test_hybrid_logger_app_specific_logging()
-    test_hybrid_logger_without_spark()
-    test_hybrid_logger_managed_spark()

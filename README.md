@@ -39,5 +39,3 @@ The data is stored in minio and the iceberg tables are created with Spark. A pys
 5. dagster: dagster pipeline to orchestrate
 
 ## Notes
-### Dagster
-Changes to assets will require full dagster-webserver restart 

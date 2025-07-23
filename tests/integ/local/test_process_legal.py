@@ -6,15 +6,19 @@ Integration tests for PV Data processing pipeline using real MinIO data
 import pytest
 from src.utils.session import create_spark_session, SparkVersion
 from src.utils.ddl import DDLLoader
-from src.legal.ingest_docs import main as docs_main
+from src.legal.ingest_docs_content import main as docs_content_main
 from src.legal.ingest_docs_metadata import main as docs_metadata_main
+from src.utils.logger import generate_job_id
+import time
+
+APP_NAME = "test_process_legal_integration"
 
 
 @pytest.fixture(scope="session")
 def spark_session():
     """Create Spark session for testing"""
     spark = create_spark_session(
-        app_name="test_process_pvdata_integration",
+        app_name=APP_NAME,
         spark_version=SparkVersion.SPARK_CONNECT_3_5,
         catalog="iceberg",
     )
@@ -26,7 +30,7 @@ def spark_session():
 def default_spark_session():
     """Create Spark session for testing"""
     spark = create_spark_session(
-        app_name="test_process_pvdata_integration",
+        app_name=APP_NAME,
         spark_version=SparkVersion.SPARK_CONNECT_3_5,
     )
     yield spark
@@ -79,12 +83,14 @@ def docs_metadata(spark_session, ddl_loader, test_namespace):
 def test_legal_docs_pipeline(spark_session, test_namespace, docs_table):
     """Test site pipeline main function"""
 
-    docs_main(
+    docs_content_main(
         namespace="test",
         table_name="docs",
         file_path_pattern="s3a://raw/docs/legal/**/**/content/*.txt",
         limit=50,
         spark_session=spark_session,
+        app_name=APP_NAME,
+        job_id=generate_job_id(APP_NAME),
     )
 
     # Verify data was processed
@@ -97,13 +103,16 @@ def test_legal_docs_pipeline(spark_session, test_namespace, docs_table):
 
 def test_legal_docs_metadata_pipeline(spark_session, test_namespace, docs_metadata):
     """Test site pipeline main function"""
+    batch_id = time.strftime("%Y%m%d")
 
     docs_metadata_main(
         namespace="test",
         table_name="docs_metadata",
+        batch_id=batch_id,
         file_path_pattern="s3a://raw/docs/legal/**/**/metadata/*.json",
         limit=50,
         spark_session=spark_session,
+        app_name=APP_NAME,
     )
 
     # Verify data was processed

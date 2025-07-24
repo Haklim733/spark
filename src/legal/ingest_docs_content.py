@@ -27,7 +27,7 @@ from src.utils.ingest import (
     process_all_partitions,
     discover_partitions,
     cleanup_intermediate_storage,
-    save_partition_to_intermediate_storage,  # NEW: Enhanced storage
+    save_partition_to_intermediate_storage,
 )
 from src.utils.wap import create_wap_branch_for_batch
 
@@ -37,19 +37,12 @@ def load_raw_content_files(content_df: DataFrame, job_id: str, logger: Logger):
 
     processing_start = time.time()
 
-    # Pure raw loading - no parsing, no business logic extraction
     raw_df = content_df.select(
         input_file_name().alias("source_file_path").cast(StringType()),  # Full S3 path
         col("file_path").cast(StringType()),  # From read_files function
-        col("raw_text").cast(StringType()),
-        regexp_extract(input_file_name(), r".*/(\d{8})/.*", 1).alias("source_date"),
-        lit(job_id).cast(StringType()).alias("job_id"),
-        current_timestamp().alias("ingested_at"),
-        # Removed updated_at - not needed for raw ELT approach
+        col("content").cast(StringType()),
+        regexp_extract(input_file_name(), r".*/(\d{8})/.*", 1).alias("file_date"),
     )
-
-    # Only filter out completely empty files
-    raw_df = raw_df.filter(col("raw_text").isNotNull() & (col("raw_text") != ""))
 
     record_count = int(raw_df.count())
     processing_time = time.time() - processing_start
@@ -287,15 +280,15 @@ def main(
 
 if __name__ == "__main__":
     app_name = Path(__file__).stem
-    job_id = generate_job_id(app_name)
+    batch_id = time.strftime("%Y%m%d")
 
     # Production configuration
     main(
         namespace="legal",
-        table_name="docs_content_raw",
+        table_name="docs_content",
         file_path_pattern="s3a://raw/docs/legal/**/**/content/*.txt",
         app_name=app_name,
-        job_id=job_id,
+        batch_id=batch_id,
         use_partitioned_processing=True,
         temp_storage_path="s3://temp-bucket/legal_content_raw",
         cleanup_policy="after_success",  # NEW: Keep for 7 days then cleanup

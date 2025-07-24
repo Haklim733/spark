@@ -12,19 +12,20 @@ CREATE OR REPLACE TABLE energy.pv_site (
     system_id STRING COMMENT 'Unique system identifier',
     file_path STRING COMMENT 'File path for the source file',
     job_id STRING COMMENT 'Job identifier for operational tracking and debugging',
-    -- Audit fields
-    loaded_at TIMESTAMP COMMENT 'Record loaded timestamp',
-    updated_at TIMESTAMP COMMENT 'Record last update timestamp',
     
     -- Distributed processing metadata
-    partition_id STRING COMMENT 'Partition identifier'
+    partition_id STRING COMMENT 'Partition identifier',
+   
+    -- Audit fields
     loaded_at TIMESTAMP COMMENT 'Record loaded timestamp',
-    updated_at TIMESTAMP COMMENT 'Record last update timestamp'
+    updated_at TIMESTAMP COMMENT 'Record last update timestamp'    
 )
 USING iceberg
 TBLPROPERTIES (
     'write.format.default' = 'parquet',
     'write.parquet.compression-codec' = 'snappy',
+    'branch.enabled' = 'true',
+    "write.wap.enabled" = 'true',
     'comment' = 'Site master data'
 );
 ALTER TABLE energy.pv_site CREATE BRANCH IF NOT EXISTS main;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Legal Documents Metadata Raw Ingestion Pipeline (ELT Approach)
-Loads raw legal document metadata files from S3 into legal.docs_metadata_raw table
+Loads raw legal document metadata files from S3 into legal.docs_metadata table
 No transformations - pure data loading with memory-aware distributed processing
 """
 import time
@@ -14,8 +14,8 @@ from pyspark.sql.functions import (
     col,
     current_timestamp,
     lit,
-    input_file_name,
     regexp_extract,
+    decode,
 )
 from src.utils.session import create_spark_session, SparkVersion
 from src.utils.logger import Logger
@@ -24,7 +24,7 @@ from src.utils.ingest import (
     insert_partitioned_data,
     calculate_job_metrics,
     discover_files,
-    create_memory_aware_partitions,
+    create_partitions,
     create_partition_metadata,
     create_partition_distribution_dataframe,
     process_partitions_spark_connect_native,
@@ -40,17 +40,32 @@ def load_raw_metadata_files(
 
     processing_start = time.time()
     # Pure raw loading - no JSON parsing, no business logic
+    # Debug: Print DataFrame schema to see what columns are available
+    print(f"🔍 DEBUG: DataFrame schema: {metadata_df.schema}")
+    print(f"🔍 DEBUG: DataFrame columns: {metadata_df.columns}")
+    print(f"🔍 DEBUG: DataFrame count: {metadata_df.count()}")
+
+    # Show a sample of the data to understand the structure
+    print("🔍 DEBUG: Sample data:")
+    metadata_df.show(5, truncate=False)
+
     raw_df = metadata_df.select(
-        input_file_name().alias("source_file_path").cast(StringType()),  # Full S3 path
-        col("file_path").cast(StringType()),  # From read_files function
-        col("raw_text").cast(StringType()),  # Raw JSON content as-is
+        col("path").alias("file_path").cast(StringType()),  # Full S3 path
+        decode(col("content"), "UTF-8").alias(
+            "content"
+        ),  # Properly decode binary to UTF-8 string
         lit(job_id).cast(StringType()).alias("job_id"),
-        regexp_extract(input_file_name(), r".*/(\d{8})/.*", 1)
-        .alias("source_date")
+        regexp_extract(
+            col("path"), r".*/(\d{8})/.*", 1
+        )  # Use path column, not input_file_name()
+        .alias("file_date")
         .cast(StringType()),
-        current_timestamp().alias("ingested_at"),
-        current_timestamp().alias("updated_at"),
     )
+
+    # Debug: Show the processed DataFrame with decoded content
+    print("🔍 DEBUG: Processed DataFrame with decoded content:")
+    raw_df.show(2, truncate=False)
+
     record_count = int(raw_df.count())
     processing_time = time.time() - processing_start
 
@@ -112,12 +127,18 @@ def main(
             f"🧠 Worker memory: {worker_memory_mb}MB (safety factor: {memory_safety_factor})"
 
             if not temp_storage_path:
-                temp_storage_path = f"s3a://temp/legal_metadata_raw/{job_id}"
+                temp_storage_path = "s3a://temp/legal_metadata"
 
             print(f"💾 Temp storage: {temp_storage_path}")
 
-            # Calculate safe partition memory limit
+            # Calculate safe partition memory limit optimized for 4x1GB cluster
             max_partition_memory_mb = int(worker_memory_mb * memory_safety_factor)
+
+            # Optimize for 4 workers - aim for 4x parallelism
+            target_partitions_per_worker = (
+                2  # 2 partitions per worker for better utilization
+            )
+            optimal_partition_count = 4 * target_partitions_per_worker
 
             print(f"📏 Max partition memory: {max_partition_memory_mb}MB")
 
@@ -138,7 +159,6 @@ def main(
                 file_path_pattern=file_path_pattern,
                 extraction_rules={
                     "date": r"(\d{8})",
-                    "doc_type": r"\d{8}/([^/]+)/",
                 },
                 logger=logger,
             )
@@ -150,13 +170,13 @@ def main(
                 {"total_files_discovered": total_files},
             )
 
-            # STAGE 2: Create memory-aware partitions
-            memory_safe_partitions = create_memory_aware_partitions(
+            memory_safe_partitions = create_partitions(
                 files_with_sizes_df=files_with_sizes_df,
                 max_partition_memory_mb=max_partition_memory_mb,
                 processing_overhead_factor=processing_overhead_factor,
                 spark=spark,
                 logger=logger,
+                target_partition_count=optimal_partition_count,  # Guide partitioning for 4 workers
             )
 
             # STAGE 3: Generate partition metadata
@@ -176,12 +196,10 @@ def main(
                 },
             )
 
-            # STAGE 4: Create distribution DataFrame for mapInPandas
             partition_distribution_df = create_partition_distribution_dataframe(
                 spark=spark, partition_metadata=partition_metadata, logger=logger
             )
 
-            # STAGE 5: Process partitions using mapInPandas
             processing_results_df = process_partitions_spark_connect_native(
                 spark=spark,
                 partition_distribution_df=partition_distribution_df,
@@ -189,10 +207,10 @@ def main(
                 job_id=job_id,
                 temp_storage_path=temp_storage_path,
                 fail_fast=True,
+                mode="json",
                 logger=logger,
             )
 
-            # STAGE 6: Collect results and create processing state
             total_partitions = processing_results_df.count()
             successful_partitions = processing_results_df.filter(
                 col("status") == "success"
@@ -204,13 +222,27 @@ def main(
                 col("status") == "failed"
             ).count()
 
-            # Get intermediate file paths for successful partitions
-            intermediate_paths = [
-                row.output_path
-                for row in processing_results_df.filter(col("output_path").isNotNull())
-                .select("output_path")
-                .collect()
-            ]
+            # Get intermediate file paths for successful partitions with detailed tracking
+            successful_results = processing_results_df.filter(
+                col("output_path").isNotNull()
+            ).collect()
+            intermediate_paths = [row.output_path for row in successful_results]
+
+            # Log failed partitions for monitoring
+            failed_results = processing_results_df.filter(
+                col("status") == "failed"
+            ).collect()
+            for failed_result in failed_results:
+                logger.log(
+                    "partition_failure_details",
+                    "error",
+                    {
+                        "partition_id": failed_result.partition_id,
+                        "files_attempted": failed_result.files_attempted,
+                        "failed_files": failed_result.failed_files,
+                        "worker_id": failed_result.worker_id,
+                    },
+                )
 
             # Calculate total records processed
             total_records_processed = (
@@ -227,7 +259,7 @@ def main(
             }
 
             logger.log(
-                "mapinpandas_processing_completed",
+                "processing_completed",
                 "info",
                 {
                     "total_partitions": total_partitions,
@@ -248,16 +280,19 @@ def main(
             )
 
             insert_state = insert_partitioned_data(
-                processing_state=processing_state,
+                spark=spark,
+                temp_storage_path=temp_storage_path,
                 table_name=table_name,
                 namespace=namespace,
-                wap_branch=batch_id,
+                wap_branch=f"staging_{batch_id}",
                 job_id=job_id,
+                batch_id=batch_id,
                 logger=logger,
             )
 
-            # STAGE 8: Cleanup intermediate storage
-            if insert_state["status"] == "success":
+            # STAGE 8: Intelligent cleanup based on processing results
+            # Only cleanup if insert succeeded AND no failed partitions
+            if insert_state["status"] == "written_to_wap" and failed_partitions == 0:
                 cleanup_result = cleanup_intermediate_storage(
                     temp_storage_path=temp_storage_path,
                     job_id=job_id,
@@ -265,11 +300,68 @@ def main(
                     logger=logger,
                 )
                 logger.log("cleanup_completed", "info", cleanup_result)
+            else:
+                # Preserve data for debugging failed partitions
+                failed_storage_path = f"{temp_storage_path}/failed"
+                logger.log(
+                    "preserving_failed_partition_data",
+                    "warning",
+                    {
+                        "failed_partitions": failed_partitions,
+                        "temp_storage_path": temp_storage_path,
+                        "failed_storage_path": failed_storage_path,
+                        "action": "data_preserved_for_debugging",
+                        "retention_note": "Manual cleanup required",
+                    },
+                )
+
+                # Move failed partition data to separate location for analysis
+                if failed_partitions > 0:
+                    try:
+                        # Create failed data directory structure
+                        spark.sql(
+                            f"""
+                            CREATE OR REPLACE TEMPORARY VIEW failed_partition_data AS
+                            SELECT 
+                                partition_id,
+                                status,
+                                files_attempted,
+                                failed_files,
+                                processing_time_ms,
+                                estimated_memory_mb,
+                                '{job_id}' as job_id,
+                                current_timestamp() as preserved_at
+                            FROM (VALUES {','.join([f"('{r.partition_id}', '{r.status}', {r.files_attempted}, '{r.failed_files}', {r.processing_time_ms}, {r.estimated_memory_mb})" for r in failed_results])})
+                            AS t(partition_id, status, files_attempted, failed_files, processing_time_ms, estimated_memory_mb)
+                        """
+                        )
+
+                        # Save failed partition metadata for debugging
+                        spark.sql("SELECT * FROM failed_partition_data").write.mode(
+                            "overwrite"
+                        ).parquet(
+                            f"{failed_storage_path}/metadata/job_{job_id}_failed_partitions.parquet"
+                        )
+
+                        logger.log(
+                            "failed_partition_metadata_saved",
+                            "info",
+                            {
+                                "failed_metadata_path": f"{failed_storage_path}/metadata/job_{job_id}_failed_partitions.parquet",
+                                "failed_partitions_count": failed_partitions,
+                            },
+                        )
+                    except Exception as e:
+                        logger.log(
+                            "failed_partition_metadata_save_error",
+                            "warning",
+                            {"error": str(e), "job_id": job_id},
+                        )
 
             # Calculate job metrics
             job_metrics = calculate_job_metrics(
                 insert_results={
-                    "total_records": insert_state["total_records_inserted"]
+                    "total_records": insert_state.get("records_written", 0)
                 },
                 job_start_time=job_start_time,
                 logger=logger,
@@ -299,7 +391,7 @@ def main(
                 f"✅ Memory-aware legal documents metadata ingestion completed successfully"
             )
             print(
-                f"📊 Job metrics: {job_metrics['job_status']} - {job_metrics.get('total_records_inserted', 0)} records"
+                f"📊 Job metrics: {job_metrics['job_status']} - {insert_state.get('records_written', 0)} records"
             )
             print(
                 f"🔍 Files processed: {total_files} files in {len(partition_metadata)} memory-safe partitions"
@@ -324,7 +416,7 @@ if __name__ == "__main__":
 
     main(
         namespace="legal",
-        table_name="docs_metadata_raw",
+        table_name="docs_metadata",
         file_path_pattern="s3a://raw/docs/legal/**/**/metadata/*.json",
         app_name=app_name,
         batch_id=batch_id,

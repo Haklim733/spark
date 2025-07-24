@@ -15,7 +15,7 @@ def create_wap_branch_for_batch(
     Create single WAP branch for entire batch processing
     Uses logical batch date, not job_id for idempotency
     """
-    wap_branch = f"staging-{batch_date}"
+    wap_branch = f"staging_{batch_date}"
     full_table_name = f"{namespace}.{table_name}"
 
     try:

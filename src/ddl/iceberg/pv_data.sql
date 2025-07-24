@@ -11,12 +11,11 @@ CREATE OR REPLACE TABLE energy.pv_data (
     day INT,
     job_id STRING COMMENT 'Job identifier for operational tracking and debugging',
     
-    -- Audit fields
-    loaded_at TIMESTAMP COMMENT 'Record loaded timestamp',
-    updated_at TIMESTAMP COMMENT 'Record last update timestamp',
     
     -- Distributed processing metadata
-    partition_id STRING COMMENT 'Partition identifier'
+    partition_id STRING COMMENT 'Partition identifier',
+
+    -- Audit fields
     loaded_at TIMESTAMP COMMENT 'Record loaded timestamp',
     updated_at TIMESTAMP COMMENT 'Record last update timestamp'
 )

@@ -13,7 +13,7 @@
     metadata_file_path: STRING
     
     # content
-    raw_text: STRING
+    content: STRING
     file_path: STRING
     
     # ELT Load tracking fields

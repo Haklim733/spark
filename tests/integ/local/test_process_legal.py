@@ -51,25 +51,28 @@ def test_namespace(spark_session):
 
 
 @pytest.fixture(scope="session")
-def docs_table(spark_session, ddl_loader, test_namespace):
+def table_docs_content(spark_session, ddl_loader, test_namespace):
     """Create pv_data table using DDL loader"""
+    spark_session.sql("DROP TABLE IF EXISTS test.docs_content")
     ddl_content = ddl_loader.load_ddl("legal_docs.sql")
     print(f"Original DDL:\n{ddl_content}")
 
     ddl = ddl_loader.modify_ddl(
         ddl_content=ddl_content,
-        table_name="legal.docs",
-        new_table_name="test.docs",
+        table_name="legal.docs_content",
+        new_table_name="test.docs_content",
     )
     ddl_loader.execute_iceberg_ddl(ddl, spark_session)
-    return "test.docs"
+    spark_session.sql("DESCRIBE test.docs_content")
+    return "test.docs_content"
 
 
 @pytest.fixture(scope="session")
-def docs_metadata(spark_session, ddl_loader, test_namespace):
-    """Create pv_data table using DDL loader"""
+def table_docs_metadata(spark_session, ddl_loader, test_namespace):
+    """Create raw metadata table using DDL loader"""
     ddl_content = ddl_loader.load_ddl("legal_docs_metadata.sql")
     print(f"Original DDL:\n{ddl_content}")
+    spark_session.sql("DROP TABLE IF EXISTS test.docs_metadata")
 
     ddl = ddl_loader.modify_ddl(
         ddl_content=ddl_content,
@@ -80,12 +83,12 @@ def docs_metadata(spark_session, ddl_loader, test_namespace):
     return "test.docs_metadata"
 
 
-def test_legal_docs_pipeline(spark_session, test_namespace, docs_table):
+def test_legal_docs_pipeline(spark_session, test_namespace, table_docs_content):
     """Test site pipeline main function"""
 
     docs_content_main(
         namespace="test",
-        table_name="docs",
+        table_name=table_docs_content,
         file_path_pattern="s3a://raw/docs/legal/**/**/content/*.txt",
         limit=50,
         spark_session=spark_session,
@@ -94,16 +97,20 @@ def test_legal_docs_pipeline(spark_session, test_namespace, docs_table):
     )
 
     # Verify data was processed
-    result_df = spark_session.sql(f"SELECT COUNT(*) as count FROM {docs_table}")
+    result_df = spark_session.sql(f"SELECT COUNT(*) as count FROM {table_docs_content}")
     count = result_df.collect()[0]["count"]
     assert count > 0, "Legal pipeline should process some records"
 
     print(f"✅ Site pipeline processed {count} records")
 
 
-def test_legal_docs_metadata_pipeline(spark_session, test_namespace, docs_metadata):
+def test_legal_docs_metadata_pipeline(
+    spark_session, test_namespace, table_docs_metadata
+):
     """Test site pipeline main function"""
     batch_id = time.strftime("%Y%m%d")
+    spark_session.sql(f"DESCRIBE {table_docs_metadata}").show()
+    spark_session.sql(f"SELECT * FROM {table_docs_metadata}.refs").show()
 
     docs_metadata_main(
         namespace="test",
@@ -116,7 +123,9 @@ def test_legal_docs_metadata_pipeline(spark_session, test_namespace, docs_metada
     )
 
     # Verify data was processed
-    result_df = spark_session.sql(f"SELECT COUNT(*) as count FROM {docs_metadata}")
+    result_df = spark_session.sql(
+        f"SELECT COUNT(*) as count FROM {table_docs_metadata}.branch_staging_{batch_id}"
+    )
     count = result_df.collect()[0]["count"]
     assert count > 0, "Legal pipeline should process some records"
 

@@ -8,23 +8,23 @@ CREATE OR REPLACE TABLE legal.docs (
     document_type STRING COMMENT 'Type of legal document (contract, agreement, etc.)',
     
     -- Content data
-    raw_text STRING COMMENT 'Full text content of the legal document',
+    content STRING COMMENT 'Full text content of the legal document',
+    generated_at TIMESTAMP COMMENT 'Timestamp when content was generated',
     
     -- File tracking
     file_path STRING COMMENT 'S3 path to the original content file',
-    source_date STRING COMMENT 'Date of the original content file',
+    file_date STRING COMMENT 'Date of the original content file',
     
-    -- Processing metadata
-    job_id STRING COMMENT 'Job identifier that processed this document', 
     
     -- Audit fields
+    job_id STRING COMMENT 'Job identifier that processed this document', 
     partition_id STRING COMMENT 'Partition identifier',
     loaded_at TIMESTAMP COMMENT 'Record loaded timestamp',
-    updated_at TIMESTAMP COMMENT 'Record last update timestamp',
+    updated_at TIMESTAMP COMMENT 'Record last update timestamp'
     
 )
 USING ICEBERG
-PARTITIONED BY source_date
+PARTITIONED BY ( file_date, partition_id ) 
 TBLPROPERTIES (
     'write.format.default' = 'parquet',
     'write.parquet.compression-codec' = 'snappy',

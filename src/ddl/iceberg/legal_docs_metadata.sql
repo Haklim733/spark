@@ -6,32 +6,24 @@ CREATE OR REPLACE TABLE legal.docs_metadata (
     -- Primary identification
     document_id STRING COMMENT 'Unique identifier for the legal document',
     document_type STRING COMMENT 'Type of legal document (contract, agreement, etc.)',
-    
-    -- Document metadata
-    source STRING COMMENT 'Source system or organization that provided the document',
-    language STRING COMMENT 'Language of the document (e.g., en, es, fr)',
-    file_size BIGINT COMMENT 'Size of the original file in bytes',
-    method STRING COMMENT 'Processing method used to extract the document',
-    
-    -- Schema and versioning
-    schema_version STRING COMMENT 'Version of the schema used for processing',
-    
+    content STRING COMMENT 'Raw JSON content as-is',
+      
     -- File tracking
-    metadata_file_path STRING COMMENT 'S3 path to the original metadata file',
-    source_date STRING COMMENT 'Date of the original metadata file',
+    file_path STRING COMMENT 'S3 path to the original metadata file',
+    file_date STRING COMMENT 'Date of the original metadata file',
     
     -- Processing metadata
-    job_id STRING COMMENT 'Job identifier that processed this document',
     generated_at TIMESTAMP COMMENT 'Timestamp when metadata was generated',
     
     -- Audit fields
+    job_id STRING COMMENT 'Job identifier that processed this document',
     partition_id STRING COMMENT 'Partition identifier',
     loaded_at TIMESTAMP COMMENT 'Record loaded timestamp',
     updated_at TIMESTAMP COMMENT 'Record last update timestamp'
 
 )
 USING ICEBERG
-PARTITIONED BY source_date, partition_id
+PARTITIONED BY (file_date, partition_id)
 TBLPROPERTIES (
     'write.format.default' = 'parquet',
     'write.parquet.compression-codec' = 'snappy',

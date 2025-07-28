@@ -24,7 +24,7 @@ class DDLLoader:
         Load DDL file
 
         Args:
-            ddl_file: Path to the DDL file (e.g., 'pvdata.sql')
+            ddl_file: Path to the DDL file (e.g., 'pvdata.sql' or 'energy/pv_data.sql')
 
         Returns:
             DDL string
@@ -71,7 +71,7 @@ class DDLLoader:
         """Extract all table names referenced in Iceberg DDL files"""
         table_names = set()
 
-        for ddl_file in iceberg_ddl_dir.glob("*.sql"):
+        for ddl_file in iceberg_ddl_dir.glob("**/*.sql"):
             try:
                 with open(ddl_file, "r") as f:
                     content = f.read()

@@ -46,13 +46,15 @@ def main():
 
             # Execute all Iceberg DDL files with enhanced table name handling
             iceberg_success_count = 0
-            iceberg_files = list(iceberg_ddl_dir.glob("*.sql"))
+            iceberg_files = list(iceberg_ddl_dir.glob("**/*.sql"))
 
             for ddl_file in iceberg_files:
                 print(f"\n🔧 Processing: {ddl_file.name}")
 
                 try:
-                    content = ddl_loader.load_ddl(ddl_file.name)
+                    # Get relative path from iceberg_ddl_dir
+                    relative_path = ddl_file.relative_to(iceberg_ddl_dir)
+                    content = ddl_loader.load_ddl(str(relative_path))
                     success = ddl_loader.execute_iceberg_ddl(content, spark)
 
                     if success:

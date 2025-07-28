@@ -54,7 +54,7 @@ def test_namespace(spark_session):
 def table_docs_content(spark_session, ddl_loader, test_namespace):
     """Create pv_data table using DDL loader"""
     spark_session.sql("DROP TABLE IF EXISTS test.docs_content")
-    ddl_content = ddl_loader.load_ddl("legal_docs.sql")
+    ddl_content = ddl_loader.load_ddl("docs_content.sql")
     print(f"Original DDL:\n{ddl_content}")
 
     ddl = ddl_loader.modify_ddl(
@@ -70,7 +70,7 @@ def table_docs_content(spark_session, ddl_loader, test_namespace):
 @pytest.fixture(scope="session")
 def table_docs_metadata(spark_session, ddl_loader, test_namespace):
     """Create raw metadata table using DDL loader"""
-    ddl_content = ddl_loader.load_ddl("legal_docs_metadata.sql")
+    ddl_content = ddl_loader.load_ddl("docs_metadata.sql")
     print(f"Original DDL:\n{ddl_content}")
     spark_session.sql("DROP TABLE IF EXISTS test.docs_metadata")
 

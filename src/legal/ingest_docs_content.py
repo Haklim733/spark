@@ -24,10 +24,12 @@ from src.utils.metrics import Operation, OperationStatus
 from src.utils.ingest import (
     insert_partitioned_data,
     calculate_job_metrics,
-    process_all_partitions,
-    discover_partitions,
+    discover_files,
+    create_partitions,
+    create_partition_metadata,
+    create_partition_distribution_dataframe,
+    process_partitions_spark_connect_native,
     cleanup_intermediate_storage,
-    save_partition_to_intermediate_storage,
 )
 from src.utils.wap import create_wap_branch_for_batch
 
@@ -39,7 +41,7 @@ def load_raw_content_files(content_df: DataFrame, job_id: str, logger: Logger):
 
     raw_df = content_df.select(
         input_file_name().alias("source_file_path").cast(StringType()),  # Full S3 path
-        col("file_path").cast(StringType()),  # From read_files function
+        col("path").cast(StringType()).alias("file_path"),  # From read_files function
         col("content").cast(StringType()),
         regexp_extract(input_file_name(), r".*/(\d{8})/.*", 1).alias("file_date"),
     )
@@ -66,16 +68,16 @@ def main(
     table_name: str,
     file_path_pattern: str,
     app_name: str,
-    job_id: str,
-    spark_session: Optional[SparkSession] = None,
+    batch_id: str,
+    spark_session: Optional[SparkSession],
     limit: Optional[int] = None,
-    use_partitioned_processing: bool = True,
     temp_storage_path: Optional[str] = None,
-    cleanup_policy: str = "after_success",
-    retention_days: int = 7,
-    environment: str = "production",
+    worker_memory_mb: int = 700,
+    memory_safety_factor: float = 0.6,
+    processing_overhead_factor: float = 3.0,
 ):
-    """Main function for raw content ingestion with enhanced intermediate storage"""
+    """Main function for raw content ingestion with memory-aware distributed processing"""
+    job_id = generate_job_id(app_name)
 
     # Use provided Spark session or create a new one
     if spark_session is not None:
@@ -90,182 +92,249 @@ def main(
         )
         should_stop_spark = True
 
-    # Environment-based retention policies
-    RETENTION_POLICIES = {
-        "production": 7,
-        "staging": 3,
-        "development": 1,
-    }
-
-    effective_retention = RETENTION_POLICIES.get(environment, retention_days)
-
     try:
         job_start_time = time.time()
 
-        with Logger(
-            spark=spark,
-            app_name=app_name,
-            job_id=job_id,
-        ) as logger:
+        with Logger(spark=spark_session, app_name=app_name, job_id=job_id) as logger:
 
-            print(f"📄 Starting raw legal documents content ingestion (ELT)...")
+            print(
+                f"📄 Starting memory-aware legal documents content ingestion (ELT)..."
+            )
             print(f"📁 Source: {file_path_pattern}")
             print(f"🎯 Target: {namespace}.{table_name}")
             print(f"📋 Job ID: {job_id}")
             print(f"🔧 Processing: Raw loading only (no transformations)")
-            print(f"⚙️ Partitioned processing: {use_partitioned_processing}")
-            print(
-                f"🧹 Cleanup policy: {cleanup_policy} (retention: {effective_retention} days)"
+            f"🧠 Worker memory: {worker_memory_mb}MB (safety factor: {memory_safety_factor})"
+
+            if not temp_storage_path:
+                temp_storage_path = "s3a://temp/legal_content"
+
+            print(f"💾 Temp storage: {temp_storage_path}")
+
+            # Calculate safe partition memory limit optimized for 4x1GB cluster
+            max_partition_memory_mb = int(worker_memory_mb * memory_safety_factor)
+
+            # Optimize for 4 workers - aim for 4x parallelism
+            target_partitions_per_worker = (
+                2  # 2 partitions per worker for better utilization
             )
-            print(f"🌍 Environment: {environment}")
+            optimal_partition_count = 4 * target_partitions_per_worker
 
-            if use_partitioned_processing:
-                if not temp_storage_path:
-                    temp_storage_path = f"s3://temp-bucket/legal_content_raw/{job_id}"
+            print(f"📏 Max partition memory: {max_partition_memory_mb}MB")
 
-                print(f"💾 Temp storage: {temp_storage_path}")
+            # STAGE 1: Discover all files with their sizes
+            logger.log(
+                "memory_aware_workflow_started",
+                "info",
+                {
+                    "file_path_pattern": file_path_pattern,
+                    "worker_memory_mb": worker_memory_mb,
+                    "max_partition_memory_mb": max_partition_memory_mb,
+                    "job_id": job_id,
+                },
+            )
 
-                # STAGE 1: Simple adaptive partitioning (no extraction rules)
-                discovery_result = discover_partitions(
-                    spark=spark_session,
-                    file_path_pattern=file_path_pattern,
-                    partition_strategy="adaptive",
-                    logger=logger,
-                    max_files_per_partition=500,  # Content files might be larger
-                    max_size_per_partition_mb=1024,  # 1GB partitions
-                )
+            files_with_sizes_df = discover_files(
+                spark=spark,
+                file_path_pattern=file_path_pattern,
+                extraction_rules={
+                    "date": r"(\d{8})",
+                },
+                logger=logger,
+            )
 
-                if discovery_result["status"] != "success":
-                    raise Exception(
-                        f"Partition discovery failed: {discovery_result.get('error', 'Unknown error')}"
-                    )
+            total_files = files_with_sizes_df.count()
+            logger.log(
+                "file_discovery_completed",
+                "info",
+                {"total_files_discovered": total_files},
+            )
 
-                if logger:
-                    logger.log(
-                        "raw_content_partition_discovery_summary",
-                        "info",
-                        {
-                            "partitions_discovered": discovery_result[
-                                "partition_count"
-                            ],
-                            "strategy_used": discovery_result["strategy_used"],
-                            "discovery_time_ms": discovery_result["discovery_time_ms"],
-                            "cleanup_policy": cleanup_policy,
-                            "retention_days": effective_retention,
-                        },
-                    )
+            memory_safe_partitions = create_partitions(
+                files_with_sizes_df=files_with_sizes_df,
+                max_partition_memory_mb=max_partition_memory_mb,
+                processing_overhead_factor=processing_overhead_factor,
+                spark=spark,
+                logger=logger,
+                target_partition_count=optimal_partition_count,  # Guide partitioning for 4 workers
+            )
 
-                # STAGE 2: Process partitions with enhanced intermediate storage
-                results = process_all_partitions(
-                    spark=spark_session,
-                    file_path_pattern=file_path_pattern,
-                    processing_func=lambda df: load_raw_content_files(
-                        df, job_id, logger
-                    ),
-                    partitions=discovery_result["partitions"],
-                    partition_strategy="adaptive",
-                    max_retries=3,
-                    fail_fast=True,
-                    min_success_rate=1.0,
-                    mode="text",  # Read as text files
-                    extraction_rules=None,  # No extraction rules needed
-                    limit=limit,
-                    temp_storage_path=temp_storage_path,
-                    cleanup_policy=cleanup_policy,  # NEW: Pass cleanup policy
-                    job_id=job_id,  # NEW: Explicit job_id
-                    logger=logger,
-                )
+            # STAGE 3: Generate partition metadata
+            partition_metadata = create_partition_metadata(
+                files_with_sizes_df=files_with_sizes_df,
+                memory_safe_partitions=memory_safe_partitions,
+                processing_overhead_factor=processing_overhead_factor,
+                logger=logger,
+            )
 
-                # STAGE 3: Insert raw data from intermediate storage
-                processing_state = {
-                    "status": (
-                        "success" if results["successful_partitions"] > 0 else "failed"
-                    ),
-                    "total_records_processed": sum(
-                        result.get("record_count", 0)
-                        for result in results["partition_results"].values()
-                        if result.get("intermediate_file_path") is not None
-                    ),
-                    "total_partitions": results["total_partitions"],
-                    "intermediate_file_paths": results["intermediate_file_paths"],
-                }
-                # STAGE 2: Create single WAP branch for entire batch
-                wap_branch = create_wap_branch_for_batch(
-                    spark=spark,
-                    table_name=table_name,
-                    namespace=namespace,
-                    batch_date=batch_id,
-                    logger=logger,
-                )
+            logger.log(
+                "memory_aware_partitions_created",
+                "info",
+                {
+                    "total_partitions": len(partition_metadata),
+                    "max_partition_memory_mb": max_partition_memory_mb,
+                },
+            )
 
-                insert_state = insert_partitioned_data(
-                    processing_state=processing_state,
-                    table_name=table_name,
-                    namespace=namespace,
-                    job_id=job_id,
-                    logger=logger,
-                )
+            partition_distribution_df = create_partition_distribution_dataframe(
+                spark=spark, partition_metadata=partition_metadata, logger=logger
+            )
 
-                # STAGE 4: Enhanced cleanup with retention policies
-                if insert_state["status"] == "success":
-                    cleanup_result = cleanup_intermediate_storage(
-                        temp_storage_path=temp_storage_path,
-                        job_id=job_id,
-                        cleanup_policy=cleanup_policy,
-                        retention_days=effective_retention,
-                        logger=logger,
-                    )
+            processing_results_df = process_partitions_spark_connect_native(
+                spark=spark,
+                partition_distribution_df=partition_distribution_df,
+                processing_func=lambda df: load_raw_content_files(df, job_id, logger),
+                job_id=job_id,
+                temp_storage_path=temp_storage_path,
+                fail_fast=True,
+                mode="text",
+                logger=logger,
+            )
 
-                    if logger:
-                        logger.log(
-                            "content_job_cleanup_completed",
-                            "info",
-                            {
-                                "cleanup_status": cleanup_result["status"],
-                                "cleanup_policy": cleanup_policy,
-                                "retention_days": effective_retention,
-                                "job_id": job_id,
-                            },
-                        )
+            total_partitions = processing_results_df.count()
+            successful_partitions = processing_results_df.filter(
+                col("status") == "success"
+            ).count()
+            partial_success_partitions = processing_results_df.filter(
+                col("status") == "partial_success"
+            ).count()
+            failed_partitions = processing_results_df.filter(
+                col("status") == "failed"
+            ).count()
 
-                # Enhanced job metrics
-                job_metrics = calculate_job_metrics(
-                    insert_results={
-                        "total_records": insert_state["total_records_inserted"]
-                    },
-                    job_start_time=job_start_time,
-                    logger=logger,
-                    files_count=processing_state["total_partitions"],
-                    records_count=processing_state["total_records_processed"],
-                    source_system="legal_content_raw",
-                    job_type="raw_elt_ingestion",
-                )
+            # Get intermediate file paths for successful partitions with detailed tracking
+            successful_results = processing_results_df.filter(
+                col("output_path").isNotNull()
+            ).collect()
+            intermediate_paths = [row.output_path for row in successful_results]
 
-                job_metrics.update(
+            # Log failed partitions for monitoring
+            failed_results = processing_results_df.filter(
+                col("status") == "failed"
+            ).collect()
+            for failed_result in failed_results:
+                logger.log(
+                    "partition_failure_details",
+                    "error",
                     {
-                        "processing_approach": "raw_elt",
-                        "transformations_applied": "none",
-                        "cleanup_policy": cleanup_policy,
-                        "retention_days": effective_retention,
-                        "environment": environment,
-                        "discovery_result": discovery_result,
-                        "processing_result": results,
-                        "insert_result": insert_state,
-                        "cleanup_result": (
-                            cleanup_result if "cleanup_result" in locals() else None
-                        ),
-                    }
+                        "partition_id": failed_result.partition_id,
+                        "files_attempted": failed_result.files_attempted,
+                        "failed_files": failed_result.failed_files,
+                        "worker_id": failed_result.worker_id,
+                    },
                 )
 
-            print(f"✅ Raw legal documents content ingestion completed successfully")
+            # Calculate total records processed
+            total_records_processed = (
+                processing_results_df.agg({"record_count": "sum"}).collect()[0][0] or 0
+            )
+
+            processing_state = {
+                "status": "success" if successful_partitions > 0 else "failed",
+                "total_records_processed": total_records_processed,
+                "total_partitions": total_partitions,
+                "successful_partitions": successful_partitions,
+                "failed_partitions": failed_partitions,
+                "intermediate_file_paths": intermediate_paths,
+            }
+
+            logger.log(
+                "processing_completed",
+                "info",
+                {
+                    "total_partitions": total_partitions,
+                    "successful_partitions": successful_partitions,
+                    "failed_partitions": failed_partitions,
+                    "total_records_processed": total_records_processed,
+                    "intermediate_files_created": len(intermediate_paths),
+                },
+            )
+            # STAGE 7: Create WAP branch and insert data
+            create_wap_branch_for_batch(
+                spark=spark,
+                table_name=table_name,
+                namespace=namespace,
+                batch_date=batch_id,
+                logger=logger,
+            )
+
+            insert_state = insert_partitioned_data(
+                spark=spark,
+                temp_storage_path=temp_storage_path,
+                table_name=table_name,
+                namespace=namespace,
+                wap_branch=f"staging_{batch_id}",
+                job_id=job_id,
+                batch_id=batch_id,
+                logger=logger,
+            )
+
+            # STAGE 8: Intelligent cleanup based on processing results
+            # Only cleanup if insert succeeded AND no failed partitions
+            if insert_state["status"] == "written_to_wap" and failed_partitions == 0:
+                cleanup_result = cleanup_intermediate_storage(
+                    temp_storage_path=temp_storage_path,
+                    job_id=job_id,
+                    retention_days=7,  # Keep for 7 days
+                    logger=logger,
+                )
+                logger.log("cleanup_completed", "info", cleanup_result)
+
+            else:
+                # Preserve data for debugging failed partitions
+                failed_storage_path = f"{temp_storage_path}/failed"
+                logger.log(
+                    "preserving_failed_partition_data",
+                    "warning",
+                    {
+                        "failed_partitions": failed_partitions,
+                        "temp_storage_path": temp_storage_path,
+                        "failed_storage_path": failed_storage_path,
+                        "action": "data_preserved_for_debugging",
+                        "retention_note": "Manual cleanup required",
+                    },
+                )
+
+            # Calculate job metrics
+            job_metrics = calculate_job_metrics(
+                insert_results={
+                    "total_records": insert_state.get("records_written", 0)
+                },
+                job_start_time=job_start_time,
+                logger=logger,
+                files_count=total_files,
+                records_count=total_records_processed,
+            )
+
+            job_metrics.update(
+                {
+                    "processing_approach": "memory_aware_mapinpandas_elt",
+                    "transformations_applied": "none",
+                    "worker_memory_mb": worker_memory_mb,
+                    "max_partition_memory_mb": max_partition_memory_mb,
+                    "memory_safety_factor": memory_safety_factor,
+                    "processing_overhead_factor": processing_overhead_factor,
+                    "total_files_discovered": total_files,
+                    "memory_partitions_created": len(partition_metadata),
+                    "processing_state": processing_state,
+                    "insert_result": insert_state,
+                    "cleanup_result": (
+                        cleanup_result if "cleanup_result" in locals() else None
+                    ),
+                }
+            )
+
             print(
-                f"📊 Job metrics: {job_metrics['job_status']} - {job_metrics.get('records_inserted', 0)} records"
+                f"✅ Memory-aware legal documents content ingestion completed successfully"
             )
             print(
-                f"🔍 Raw files loaded: {job_metrics.get('processing_result', {}).get('successful_partitions', 0)} partitions"
+                f"📊 Job metrics: {job_metrics['job_status']} - {insert_state.get('records_written', 0)} records"
             )
             print(
-                f"🧹 Cleanup: {cleanup_result.get('status', 'unknown')} ({cleanup_policy})"
+                f"🔍 Files processed: {total_files} files in {len(partition_metadata)} memory-safe partitions"
+            )
+            print(
+                f"⚡ Success rate: {successful_partitions}/{total_partitions} partitions successful"
             )
 
             return job_metrics
@@ -280,18 +349,17 @@ def main(
 
 if __name__ == "__main__":
     app_name = Path(__file__).stem
-    batch_id = time.strftime("%Y%m%d")
+    batch_id = time.strftime("%Y%m%d")  # Use date format for batch_id
 
-    # Production configuration
     main(
         namespace="legal",
         table_name="docs_content",
         file_path_pattern="s3a://raw/docs/legal/**/**/content/*.txt",
         app_name=app_name,
         batch_id=batch_id,
-        use_partitioned_processing=True,
-        temp_storage_path="s3://temp-bucket/legal_content_raw",
-        cleanup_policy="after_success",  # NEW: Keep for 7 days then cleanup
-        retention_days=7,
-        environment="production",  # NEW: Environment-based policies
+        spark_session=None,  # Will create new session
+        temp_storage_path="s3a://temp-bucket/legal_content_raw",
+        worker_memory_mb=700,  # Your constraint
+        memory_safety_factor=0.6,  # 60% of worker memory for safety
+        processing_overhead_factor=3.0,  # Processing uses 3x raw data size
     )

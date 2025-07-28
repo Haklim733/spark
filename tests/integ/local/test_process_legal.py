@@ -54,7 +54,7 @@ def test_namespace(spark_session):
 def table_docs_content(spark_session, ddl_loader, test_namespace):
     """Create pv_data table using DDL loader"""
     spark_session.sql("DROP TABLE IF EXISTS test.docs_content")
-    ddl_content = ddl_loader.load_ddl("docs_content.sql")
+    ddl_content = ddl_loader.load_ddl("legal/docs_content.sql")
     print(f"Original DDL:\n{ddl_content}")
 
     ddl = ddl_loader.modify_ddl(
@@ -70,7 +70,7 @@ def table_docs_content(spark_session, ddl_loader, test_namespace):
 @pytest.fixture(scope="session")
 def table_docs_metadata(spark_session, ddl_loader, test_namespace):
     """Create raw metadata table using DDL loader"""
-    ddl_content = ddl_loader.load_ddl("docs_metadata.sql")
+    ddl_content = ddl_loader.load_ddl("legal/docs_metadata.sql")
     print(f"Original DDL:\n{ddl_content}")
     spark_session.sql("DROP TABLE IF EXISTS test.docs_metadata")
 
@@ -86,18 +86,24 @@ def table_docs_metadata(spark_session, ddl_loader, test_namespace):
 def test_legal_docs_pipeline(spark_session, test_namespace, table_docs_content):
     """Test site pipeline main function"""
 
+    batch_id = time.strftime("%Y%m%d")
+    spark_session.sql(f"DESCRIBE {table_docs_content}").show()
+    spark_session.sql(f"SELECT * FROM {table_docs_content}.refs").show()
+
     docs_content_main(
         namespace="test",
-        table_name=table_docs_content,
+        table_name="docs_content",
+        batch_id=batch_id,
         file_path_pattern="s3a://raw/docs/legal/**/**/content/*.txt",
         limit=50,
         spark_session=spark_session,
         app_name=APP_NAME,
-        job_id=generate_job_id(APP_NAME),
     )
 
     # Verify data was processed
-    result_df = spark_session.sql(f"SELECT COUNT(*) as count FROM {table_docs_content}")
+    result_df = spark_session.sql(
+        f"SELECT COUNT(*) as count FROM {table_docs_content}.branch_staging_{batch_id}"
+    )
     count = result_df.collect()[0]["count"]
     assert count > 0, "Legal pipeline should process some records"
 

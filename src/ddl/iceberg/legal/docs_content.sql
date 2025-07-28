@@ -2,7 +2,7 @@
 -- Stores the actual text content of legal documents processed from S3
 -- Partitioned by document_type and batch_id for optimal storage and retrieval
 
-CREATE OR REPLACE TABLE legal.docs (
+CREATE OR REPLACE TABLE legal.docs_content (
     -- Primary identification
     document_id STRING COMMENT 'Unique identifier for the legal document, matches legal_docs_metadata.document_id',
     document_type STRING COMMENT 'Type of legal document (contract, agreement, etc.)',

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 # Import the job that this sensor will launch
 from .definitions import full_log_monitoring_job
-from src.utils.ingest import generate_job_id
+from src.utils.logger import generate_job_id
 
 
 @sensor(

@@ -11,15 +11,13 @@ from pyspark.sql import SparkSession
 from pyspark.sql.types import DoubleType, TimestampType
 from pyspark.sql.functions import lit, current_timestamp
 from src.utils.session import create_spark_session, SparkVersion
-from src.utils.logger import Logger
+from src.utils.logger import Logger, generate_job_id
 from src.utils.metrics import ErrorCode, Operation, OperationStatus
 from src.utils.ingest import (
     InsertMode,
     calculate_job_metrics,
     check_table_exists,
-    generate_job_id,
     insert_records,
-    count_files,
     read_files,
     safe_cast_columns,
     _safe_add_distributed_columns,

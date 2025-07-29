@@ -54,4 +54,4 @@ def slack_failure_notification(context: HookContext):
 
 
 # Export the hook for use in job definitions
-failure_slack_hook = frozenset([slack_failure_notification])
+failure_slack_hook = slack_failure_notification

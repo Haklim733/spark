@@ -414,13 +414,23 @@ def spark_logs_uploaded_to_iceberg(
             all_parsed_logs.extend(hybrid_logs)
             logger.info(f"✅ Found {len(hybrid_logs)} hybrid log entries")
 
+        # DEBUG: Additional logging for troubleshooting
+        logger.info(f"🔍 DEBUG: all_parsed_logs count: {len(all_parsed_logs)}")
+        if all_parsed_logs:
+            logger.info(f"🔍 DEBUG: Sample log entry: {all_parsed_logs[0]}")
+            
         # Correlate logs by job_id
         if all_parsed_logs:
             correlated_logs = log_parser.correlate_logs_by_job_id(all_parsed_logs)
             logger.info(f"🎯 Total correlated log entries: {len(correlated_logs)}")
+            if correlated_logs:
+                logger.info(f"🔍 DEBUG: Sample correlated log: {correlated_logs[0]}")
         else:
             correlated_logs = []
             logger.warning("⚠️ No log entries found to process")
+            logger.warning(f"🔍 DEBUG: Discovery showed {len(discovered_files)} file types")
+            logger.warning(f"🔍 DEBUG: Config - app_name: {config.app_name}, job_id: {config.job_id}")
+            logger.warning(f"🔍 DEBUG: Discovered files summary: {list(discovered_files.keys())}")
 
         if correlated_logs:
             # Apply limits if configured
@@ -432,8 +442,10 @@ def spark_logs_uploaded_to_iceberg(
 
             # Upload to Iceberg using the built-in method
             logger.info(
-                f" Starting upload to {config.namespace}.{config.table_name}..."
+                f"📤 Starting upload to {config.namespace}.{config.table_name}..."
             )
+            logger.info(f"🔍 DEBUG: About to save {len(correlated_logs)} logs to table")
+            
             result = log_parser.save_to_iceberg(
                 logs=correlated_logs,
                 spark_session=spark,
@@ -441,9 +453,19 @@ def spark_logs_uploaded_to_iceberg(
             )
 
             total_entries = result.get("records_inserted", 0)
-            logger.info(
-                f"✅ Successfully uploaded {total_entries} log entries to {config.namespace}.{config.table_name}"
-            )
+            upload_status = result.get("status", "unknown")
+            
+            if upload_status == "success":
+                logger.info(
+                    f"✅ Successfully uploaded {total_entries} log entries to {config.namespace}.{config.table_name}"
+                )
+            elif upload_status == "failed":
+                error_msg = result.get("error", "Unknown error")
+                logger.error(f"❌ Upload failed: {error_msg}")
+                logger.error(f"🔍 DEBUG: Full result: {result}")
+            else:
+                logger.warning(f"⚠️ Upload completed with status: {upload_status}")
+                logger.warning(f"🔍 DEBUG: Full result: {result}")
         else:
             logger.warning("⚠️ No log entries found to upload")
             result = {"records_inserted": 0, "status": "no_data"}

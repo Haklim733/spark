@@ -8,7 +8,6 @@ import sys
 from typing import Dict, Any
 
 from dagster import DagsterInstance, materialize
-from dagster._core.execution.api import execute_job
 from dagster_graphql import DagsterGraphQLClient
 
 from src.dagster.legal.assets import (
@@ -21,11 +20,6 @@ from src.dagster.legal.assets import (
     legal_docs_metadata_processed,
     legal_docs_metadata_validation,
     legal_docs_metadata_summary,
-)
-from src.dagster.legal.definitions import (
-    legal_content_job,
-    legal_metadata_job,
-    legal_full_job,
 )
 
 
@@ -62,21 +56,26 @@ class PipelineRunner:
 
     def create_legal_content_config(self, args) -> Dict[str, Any]:
         """Create configuration for legal content pipeline"""
+        base_config = {
+            "file_path_pattern": args.content_pattern
+            or "s3a://raw/docs/legal/**/**/content/*.txt",
+            "namespace": args.namespace or "legal",
+            "table_name": args.content_table or "docs_content",
+            "temp_storage_path": args.temp_storage
+            or "s3a://temp/legal/content/processed/",
+            "worker_memory_mb": args.worker_memory,
+            "memory_safety_factor": args.memory_safety_factor,
+            "processing_overhead_factor": args.processing_overhead_factor,
+            "mode": "text",
+            "app_name_prefix": "dagster_legal_content",
+        }
+
         return {
-            "resources": {
-                "config": {
-                    "file_path_pattern": args.content_pattern
-                    or "s3a://raw/docs/legal/**/**/content/*.txt",
-                    "namespace": args.namespace or "legal",
-                    "table_name": args.content_table or "docs_content",
-                    "temp_storage_path": args.temp_storage
-                    or "s3a://temp/legal/content/processed/",
-                    "worker_memory_mb": args.worker_memory,
-                    "memory_safety_factor": args.memory_safety_factor,
-                    "processing_overhead_factor": args.processing_overhead_factor,
-                    "mode": "text",
-                    "app_name_prefix": "dagster_legal_content",
-                }
+            "ops": {
+                "legal_docs_content_files": {"config": base_config},
+                "legal_docs_content_processed": {"config": base_config},
+                "legal_docs_content_validation": {"config": base_config},
+                "legal_docs_content_summary": {"config": base_config},
             }
         }
 
@@ -107,21 +106,26 @@ class PipelineRunner:
 
     def create_energy_config(self, args) -> Dict[str, Any]:
         """Create configuration for energy pipeline"""
+        base_config = {
+            "file_path_pattern": args.file_pattern
+            or "s3a://raw/energy/**/*.parquet",
+            "namespace": args.namespace or "energy",
+            "table_name": args.table_name or "pv_data",
+            "temp_storage_path": args.temp_storage
+            or "s3a://temp/energy/processed/",
+            "worker_memory_mb": args.worker_memory,
+            "memory_safety_factor": args.memory_safety_factor,
+            "processing_overhead_factor": args.processing_overhead_factor,
+            "mode": "parquet",
+            "app_name_prefix": "dagster_energy",
+        }
+
         return {
-            "resources": {
-                "config": {
-                    "file_path_pattern": args.file_pattern
-                    or "s3a://raw/energy/**/*.parquet",
-                    "namespace": args.namespace or "energy",
-                    "table_name": args.table_name or "pv_data",
-                    "temp_storage_path": args.temp_storage
-                    or "s3a://temp/energy/processed/",
-                    "worker_memory_mb": args.worker_memory,
-                    "memory_safety_factor": args.memory_safety_factor,
-                    "processing_overhead_factor": args.processing_overhead_factor,
-                    "mode": "parquet",
-                    "app_name_prefix": "dagster_energy",
-                }
+            "ops": {
+                "energy_pv_data_files": {"config": base_config},
+                "energy_pv_data_processed": {"config": base_config},
+                "energy_pv_data_validation": {"config": base_config},
+                "energy_pv_data_summary": {"config": base_config},
             }
         }
 
@@ -165,8 +169,10 @@ class PipelineRunner:
                         print(f"✅ Job submitted successfully: {result}")
                 except Exception as e:
                     print(f"❌ Failed to submit job: {e}")
+                    raise Exception(f"Legal content job submission failed: {e}")
             else:
                 print("❌ No remote connection available.")
+                raise Exception("No remote connection available for job submission")
         else:
             # For assets, fall back to local materialize if instance available
             if self.instance:
@@ -178,6 +184,7 @@ class PipelineRunner:
                 print(
                     "⚠️  Asset materialization requires local Dagster instance. Use --use-job for remote execution."
                 )
+                raise Exception("No local Dagster instance available for asset materialization")
 
     def run_legal_metadata(self, args):
         """Run legal metadata pipeline"""
@@ -226,10 +233,12 @@ class PipelineRunner:
                     print(
                         "💡 Check Dagster UI at http://localhost:3000 for more details"
                     )
+                    raise Exception(f"Legal metadata job submission failed: {e}")
             else:
                 print(
                     "❌ No remote connection available. Check your Dagster cluster URL."
                 )
+                raise Exception("No remote connection available for job submission")
         else:
             # For assets, fall back to local materialize if instance available
             if self.instance:
@@ -241,6 +250,7 @@ class PipelineRunner:
                 print(
                     "⚠️  Asset materialization requires local Dagster instance. Use --use-job for remote execution."
                 )
+                raise Exception("No local Dagster instance available for asset materialization")
 
     def run_legal_full(self, args):
         """Run full legal pipeline (both content and metadata)"""
@@ -269,8 +279,10 @@ class PipelineRunner:
                         print(f"✅ Full legal job submitted successfully: {result}")
                 except Exception as e:
                     print(f"❌ Failed to submit job: {e}")
+                    raise Exception(f"Legal full job submission failed: {e}")
             else:
                 print("❌ No remote connection available.")
+                raise Exception("No remote connection available for job submission")
         else:
             # For assets, fall back to local materialize if instance available
             if self.instance:
@@ -284,6 +296,7 @@ class PipelineRunner:
                 print(
                     "⚠️  Asset materialization requires local Dagster instance. Use --use-job for remote execution."
                 )
+                raise Exception("No local Dagster instance available for asset materialization")
 
     def run_energy(self, args):
         """Run energy pipeline"""

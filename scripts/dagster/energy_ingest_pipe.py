@@ -21,7 +21,7 @@ def run_energy_pipeline(limit: int | None = None):
         site_table="site",
         system_table="system",
         limit=limit,
-        app_name_prefix="dagster_energy_ingestion",
+        app_name_prefix="dagster_ingestion",
     )
 
     print("⚡ Starting energy data ingestion pipeline...")

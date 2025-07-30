@@ -20,7 +20,7 @@ def run_pipeline(limit: int | None = None):
         content_table="docs",
         metadata_table="docs_metadata",
         limit=limit,
-        app_name_prefix="dagster_legal_ingestion",
+        app_name_prefix="dagster_ingestion",
     )
 
     print("🚀 Starting legal documents ingestion pipeline...")

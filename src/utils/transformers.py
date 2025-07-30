@@ -15,6 +15,8 @@ from pyspark.sql.functions import (
     input_file_name,
     regexp_extract,
     decode,
+    spark_partition_id,
+    monotonically_increasing_id,
 )
 
 from src.utils.pipeline import DataTransformer
@@ -37,12 +39,33 @@ class LegalMetadataTransformer(DataTransformer):
         })
 
         raw_df = df.select(
-            col("path").alias("file_path").cast(StringType()),
+            # Generate document_id from file path (extract filename without extension)
+            regexp_extract(col("path"), r".*/([^/]+)\.json$", 1)
+            .alias("document_id")
+            .cast(StringType()),
+            
+            # Extract document_type from path (e.g., contract, agreement)
+            regexp_extract(col("path"), r".*/(\w+)/metadata/.*", 1)
+            .alias("document_type")
+            .cast(StringType()),
+            
+            # Raw content
             decode(col("content"), "UTF-8").alias("content"),
-            lit(job_id).cast(StringType()).alias("job_id"),
-            regexp_extract(col("path"), r".*/(\\d{8})/.*", 1)
+            
+            # File tracking
+            col("path").alias("file_path").cast(StringType()),
+            regexp_extract(col("path"), r".*/(\d{8})/.*", 1)
             .alias("file_date")
             .cast(StringType()),
+            
+            # Processing metadata
+            current_timestamp().alias("generated_at"),
+            
+            # Audit fields
+            lit(job_id).cast(StringType()).alias("job_id"),
+            spark_partition_id().cast(StringType()).alias("partition_id"),
+            current_timestamp().alias("loaded_at"),
+            current_timestamp().alias("updated_at"),
         )
 
         print("🔍 DEBUG: Processed DataFrame with decoded content:")
@@ -76,10 +99,31 @@ class LegalContentTransformer(DataTransformer):
         processing_start = time.time()
 
         raw_df = df.select(
-            input_file_name().alias("source_file_path").cast(StringType()),
-            col("path").cast(StringType()).alias("file_path"),
+            # Generate document_id from file path (extract filename without extension)
+            regexp_extract(col("path"), r".*/([^/]+)\.txt$", 1)
+            .alias("document_id")
+            .cast(StringType()),
+            
+            # Extract document_type from path (e.g., contract, agreement)
+            regexp_extract(col("path"), r".*/(\w+)/content/.*", 1)
+            .alias("document_type")
+            .cast(StringType()),
+            
+            # Content data
             col("content").cast(StringType()),
-            regexp_extract(input_file_name(), r".*/(\\d{8})/.*", 1).alias("file_date"),
+            current_timestamp().alias("generated_at"),
+            
+            # File tracking
+            col("path").cast(StringType()).alias("file_path"),
+            regexp_extract(col("path"), r".*/(\d{8})/.*", 1)
+            .alias("file_date")
+            .cast(StringType()),
+            
+            # Audit fields
+            lit(job_id).cast(StringType()).alias("job_id"),
+            spark_partition_id().cast(StringType()).alias("partition_id"),
+            current_timestamp().alias("loaded_at"),
+            current_timestamp().alias("updated_at"),
         )
 
         record_count = int(raw_df.count())

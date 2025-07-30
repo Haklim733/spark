@@ -14,6 +14,12 @@ from pyspark.sql.functions import col
 
 from src.utils.session import create_spark_session, SparkVersion
 from src.utils.logger import Logger, generate_job_id
+from src.utils.metrics import (
+    Operation,
+    OperationMetric,
+    OperationStatus,
+    ErrorCode,
+)
 from src.utils.ingest import (
     insert_partitioned_data,
     calculate_job_metrics,
@@ -454,6 +460,137 @@ class MemoryAwareELTPipeline:
             # This would need to be adapted for direct DataFrame insertion
             # rather than intermediate storage approach
             return {"status": "success", "records_written": processed_df.count()}
+
+    def validate_wap_branch(
+        self, spark: SparkSession, expected_count: int, batch_date: str = None
+    ) -> bool:
+        """
+        Validate WAP staging branch table with expected record count
+        
+        Args:
+            spark: Spark session
+            expected_count: Expected number of records
+            batch_date: Batch date for WAP branch (defaults to config.batch_id)
+            
+        Returns:
+            bool: True if validation passes, False otherwise
+        """
+        batch_date = batch_date or self.config.batch_id
+        
+        with Logger(
+            spark=spark, app_name=self.config.app_name, job_id=self.job_id
+        ) as logger:
+            # Build WAP staging branch table name
+            table_full_name = f"{self.config.namespace}.{self.config.table_name}"
+            staging_branch_table = f"{table_full_name}.branch_staging_{batch_date}"
+            
+            try:
+                # Query the WAP staging branch
+                count_result = spark.sql(
+                    f"SELECT COUNT(*) as total_count FROM {staging_branch_table}"
+                )
+                actual_count = count_result.take(1)[0]["total_count"]
+                print(f"📊 WAP branch {staging_branch_table} total records: {actual_count:,}")
+                
+                # Validate count match
+                validation_passed = actual_count == expected_count
+                
+                if not validation_passed:
+                    print(f"❌ Count mismatch: expected {expected_count}, got {actual_count}")
+                
+                # Get distributed context for logging
+                try:
+                    spark_context = spark.sparkContext
+                    distributed_context = {
+                        "spark_app_id": spark_context.applicationId,
+                        "default_parallelism": spark_context.defaultParallelism,
+                    }
+                except:
+                    distributed_context = {}
+                
+                # Log validation result
+                logger.log(
+                    Operation.TABLE_VALIDATION.value,
+                    OperationStatus.SUCCESS.value if validation_passed else OperationStatus.ERROR.value,
+                    {
+                        "table": staging_branch_table,
+                        "validation_type": "wap_staging_branch",
+                        OperationMetric.ACTUAL_COUNT.value: actual_count,
+                        OperationMetric.EXPECTED_COUNT.value: expected_count,
+                        "validation_passed": validation_passed,
+                        **distributed_context,
+                    },
+                )
+                
+                return validation_passed
+                
+            except Exception as e:
+                print(f"❌ WAP branch validation failed: {e}")
+                
+                # Try fallback to main table
+                try:
+                    print(f"🔄 Falling back to main table: {table_full_name}")
+                    count_result = spark.sql(
+                        f"SELECT COUNT(*) as total_count FROM {table_full_name}"
+                    )
+                    actual_count = count_result.take(1)[0]["total_count"]
+                    print(f"📊 Main table {table_full_name} total records: {actual_count:,}")
+                    
+                    validation_passed = actual_count == expected_count
+                    
+                    # Get distributed context for error case
+                    try:
+                        spark_context = spark.sparkContext
+                        distributed_context = {
+                            "spark_app_id": spark_context.applicationId,
+                            "default_parallelism": spark_context.defaultParallelism,
+                        }
+                    except:
+                        distributed_context = {}
+                    
+                    logger.log(
+                        Operation.TABLE_VALIDATION.value,
+                        OperationStatus.ERROR.value,
+                        {
+                            "error_code": ErrorCode.LOAD_COUNT_MISMATCH.value,
+                            "error_message": f"WAP branch failed, fallback to main table: {str(e)}",
+                            "table": table_full_name,
+                            "validation_type": "main_table_fallback",
+                            OperationMetric.ACTUAL_COUNT.value: actual_count,
+                            OperationMetric.EXPECTED_COUNT.value: expected_count,
+                            "validation_passed": validation_passed,
+                            **distributed_context,
+                        },
+                    )
+                    
+                    return validation_passed
+                    
+                except Exception as fallback_error:
+                    print(f"❌ Main table fallback also failed: {fallback_error}")
+                    
+                    # Get distributed context for final error case
+                    try:
+                        spark_context = spark.sparkContext
+                        distributed_context = {
+                            "spark_app_id": spark_context.applicationId,
+                            "default_parallelism": spark_context.defaultParallelism,
+                        }
+                    except:
+                        distributed_context = {}
+                    
+                    logger.log(
+                        Operation.TABLE_VALIDATION.value,
+                        OperationStatus.ERROR.value,
+                        {
+                            "error_code": ErrorCode.LOAD_COUNT_MISMATCH.value,
+                            "error_message": f"Both WAP branch and main table validation failed: {str(fallback_error)}",
+                            "table": table_full_name,
+                            "validation_type": "complete_failure",
+                            **distributed_context,
+                        },
+                    )
+                    
+                    return False
 
 
 def create_pipeline_main_function(transformer_class: type) -> Callable:

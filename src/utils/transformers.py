@@ -29,10 +29,12 @@ class LegalMetadataTransformer(DataTransformer):
         """Transform legal metadata files without JSON parsing (pure ELT)"""
         processing_start = time.time()
 
-        # Debug logging
-        logger.debug(f"🔍 DEBUG: DataFrame schema: {df.schema}")
-        logger.debug(f"🔍 DEBUG: DataFrame columns: {df.columns}")
-        logger.debug(f"🔍 DEBUG: DataFrame count: {df.count()}")
+        # Debug logging using custom logger
+        logger.log("DEBUG", "SUCCESS", {
+            "message": f"DataFrame schema: {df.schema}",
+            "columns": df.columns,
+            "row_count": df.count()
+        })
 
         raw_df = df.select(
             col("path").alias("file_path").cast(StringType()),

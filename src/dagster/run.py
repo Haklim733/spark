@@ -5,8 +5,6 @@ Provides command-line interface for materializing different data pipelines
 """
 import argparse
 import sys
-import json
-import requests
 from typing import Dict, Any
 
 from dagster import DagsterInstance, materialize
@@ -34,111 +32,33 @@ from src.dagster.legal.definitions import (
 class PipelineRunner:
     """CLI runner for Dagster data pipelines"""
 
-    def __init__(self, dagster_url: str = "http://localhost:3000"):
+    def __init__(self, dagster_url: str = "http://localhost:3000", timeout: int = 60):
         self.dagster_url = dagster_url
-        self.graphql_url = f"{dagster_url}/graphql"
-        
-        # Test basic connectivity
+
+        # Initialize GraphQL client
         try:
-            response = requests.get(dagster_url)
-            self.has_remote_connection = response.status_code == 200
-            print(f"✅ Connected to Dagster web server at {dagster_url}")
+            # Parse the URL to get hostname and port
+            from urllib.parse import urlparse
+
+            parsed = urlparse(dagster_url)
+            hostname = parsed.hostname or "localhost"
+            port = parsed.port or 3000
+
+            self.client = DagsterGraphQLClient(
+                hostname=hostname, port_number=port, timeout=timeout
+            )
+            self.has_remote_connection = True
+            print(f"✅ Connected to Dagster instance at {dagster_url}")
         except Exception as e:
             print(f"⚠️  Could not connect to Dagster instance at {dagster_url}: {e}")
+            self.client = None
             self.has_remote_connection = False
-        
+
         # Keep instance for backward compatibility where needed
         try:
             self.instance = DagsterInstance.get()
         except:
             self.instance = None
-    
-    def submit_job_via_graphql(self, job_name: str, config: Dict[str, Any]) -> bool:
-        """Submit job using direct GraphQL request"""
-        mutation = """
-        mutation LaunchRun($executionParams: ExecutionParams!) {
-            launchRun(executionParams: $executionParams) {
-                __typename
-                ... on LaunchRunSuccess {
-                    run {
-                        runId
-                        status
-                    }
-                }
-                ... on PipelineNotFoundError {
-                    message
-                }
-                ... on InvalidSubsetError {
-                    message
-                }
-                ... on ConflictingExecutionParamsError {
-                    message
-                }
-                ... on NoModeProvidedError {
-                    message
-                }
-                ... on RunConfigValidationInvalid {
-                    errors {
-                        message
-                        path
-                        reason
-                    }
-                }
-            }
-        }
-        """
-        
-        variables = {
-            "executionParams": {
-                "selector": {
-                    "jobName": job_name,
-                    "repositoryName": "__repository__",
-                    "repositoryLocationName": "local_ingestion"
-                },
-                "runConfigData": config
-            }
-        }
-        
-        try:
-            response = requests.post(
-                self.graphql_url,
-                json={"query": mutation, "variables": variables},
-                headers={"Content-Type": "application/json"}
-            )
-            
-            if response.status_code == 200:
-                result = response.json()
-                if "data" in result and result["data"]["launchRun"]["__typename"] == "LaunchRunSuccess":
-                    run_id = result["data"]["launchRun"]["run"]["runId"]
-                    print(f"✅ Job {job_name} submitted successfully with run ID: {run_id}")
-                    return True
-                elif "data" in result:
-                    launch_result = result["data"]["launchRun"]
-                    error_type = launch_result.get("__typename", "Unknown")
-                    if error_type == "RunConfigValidationInvalid":
-                        errors = launch_result.get("errors", [])
-                        print(f"❌ Failed to launch job ({error_type}):")
-                        for error in errors:
-                            path = " -> ".join(error.get("path", []))
-                            message = error.get("message", "No message")
-                            reason = error.get("reason", "No reason")
-                            print(f"  • Path: {path}")
-                            print(f"  • Message: {message}")
-                            print(f"  • Reason: {reason}")
-                    else:
-                        error_msg = launch_result.get("message", "No error message provided")
-                        print(f"❌ Failed to launch job ({error_type}): {error_msg}")
-                    return False
-                else:
-                    print(f"❌ GraphQL errors: {result.get('errors', 'Unknown error')}")
-                    return False
-            else:
-                print(f"❌ GraphQL request failed with status {response.status_code}: {response.text}")
-                return False
-                
-        except Exception as e:
-            print(f"❌ Error submitting job via GraphQL: {e}")
-            return False
 
     def create_legal_content_config(self, args) -> Dict[str, Any]:
         """Create configuration for legal content pipeline"""
@@ -150,7 +70,7 @@ class PipelineRunner:
                     "namespace": args.namespace or "legal",
                     "table_name": args.content_table or "docs_content",
                     "temp_storage_path": args.temp_storage
-                    or "s3a://temp-bucket/legal_content_raw",
+                    or "s3a://temp/legal/content/processed/",
                     "worker_memory_mb": args.worker_memory,
                     "memory_safety_factor": args.memory_safety_factor,
                     "processing_overhead_factor": args.processing_overhead_factor,
@@ -168,14 +88,14 @@ class PipelineRunner:
             "namespace": args.namespace or "legal",
             "table_name": args.metadata_table or "docs_metadata",
             "temp_storage_path": args.temp_storage
-            or "s3a://temp-bucket/legal_metadata_raw",
+            or "s3a://temp/legal/metadata/processed/",
             "worker_memory_mb": args.worker_memory,
             "memory_safety_factor": args.memory_safety_factor,
             "processing_overhead_factor": args.processing_overhead_factor,
             "mode": "json",
             "app_name_prefix": "dagster_legal_metadata",
         }
-        
+
         return {
             "ops": {
                 "legal_docs_metadata_files": {"config": base_config},
@@ -195,7 +115,7 @@ class PipelineRunner:
                     "namespace": args.namespace or "energy",
                     "table_name": args.table_name or "pv_data",
                     "temp_storage_path": args.temp_storage
-                    or "s3a://temp-bucket/energy_raw",
+                    or "s3a://temp/energy/processed/",
                     "worker_memory_mb": args.worker_memory,
                     "memory_safety_factor": args.memory_safety_factor,
                     "processing_overhead_factor": args.processing_overhead_factor,
@@ -229,12 +149,24 @@ class PipelineRunner:
             ]
 
         if args.use_job:
-            # Submit job to remote Dagster instance via GraphQL
-            result = self.client.submit_job_execution(
-                job_name="legal_content_pipeline",
-                run_config=config
-            )
-            print(f"✅ Job submitted with run ID: {result.run_id}")
+            if self.has_remote_connection:
+                try:
+                    result = self.client.submit_job_execution(
+                        job_name="legal_content_pipeline",
+                        repository_location_name="local_ingestion",
+                        repository_name="__repository__",
+                        run_config=config,
+                    )
+                    if hasattr(result, "run_id"):
+                        print(f"✅ Job submitted with run ID: {result.run_id}")
+                    elif isinstance(result, str):
+                        print(f"✅ Job submitted with run ID: {result}")
+                    else:
+                        print(f"✅ Job submitted successfully: {result}")
+                except Exception as e:
+                    print(f"❌ Failed to submit job: {e}")
+            else:
+                print("❌ No remote connection available.")
         else:
             # For assets, fall back to local materialize if instance available
             if self.instance:
@@ -243,7 +175,9 @@ class PipelineRunner:
                 )
                 print(f"✅ Materialized {len(assets)} assets successfully")
             else:
-                print("⚠️  Asset materialization requires local Dagster instance. Use --use-job for remote execution.")
+                print(
+                    "⚠️  Asset materialization requires local Dagster instance. Use --use-job for remote execution."
+                )
 
     def run_legal_metadata(self, args):
         """Run legal metadata pipeline"""
@@ -270,14 +204,32 @@ class PipelineRunner:
 
         if args.use_job:
             if self.has_remote_connection:
-                # Submit job to remote Dagster instance via direct GraphQL
+                # Submit job using DagsterGraphQLClient
                 print("🚀 Submitting job to remote Dagster instance...")
                 print(f"📋 Config being sent: {config}")
-                success = self.submit_job_via_graphql("legal_metadata_pipeline", config)
-                if not success:
-                    print("💡 Check Dagster UI at http://localhost:3000 for more details")
+                try:
+                    result = self.client.submit_job_execution(
+                        job_name="legal_metadata_pipeline",
+                        repository_location_name="local_ingestion",
+                        repository_name="__repository__",
+                        run_config=config,
+                    )
+                    # Handle different return types
+                    if hasattr(result, "run_id"):
+                        print(f"✅ Job submitted with run ID: {result.run_id}")
+                    elif isinstance(result, str):
+                        print(f"✅ Job submitted with run ID: {result}")
+                    else:
+                        print(f"✅ Job submitted successfully: {result}")
+                except Exception as e:
+                    print(f"❌ Failed to submit job: {e}")
+                    print(
+                        "💡 Check Dagster UI at http://localhost:3000 for more details"
+                    )
             else:
-                print("❌ No remote connection available. Check your Dagster cluster URL.")
+                print(
+                    "❌ No remote connection available. Check your Dagster cluster URL."
+                )
         else:
             # For assets, fall back to local materialize if instance available
             if self.instance:
@@ -286,7 +238,9 @@ class PipelineRunner:
                 )
                 print(f"✅ Materialized {len(assets)} assets successfully")
             else:
-                print("⚠️  Asset materialization requires local Dagster instance. Use --use-job for remote execution.")
+                print(
+                    "⚠️  Asset materialization requires local Dagster instance. Use --use-job for remote execution."
+                )
 
     def run_legal_full(self, args):
         """Run full legal pipeline (both content and metadata)"""
@@ -297,12 +251,26 @@ class PipelineRunner:
         metadata_config = self.create_legal_metadata_config(args)
 
         if args.use_job:
-            # Submit job to remote Dagster instance via GraphQL
-            result = self.client.submit_job_execution(
-                job_name="legal_full_pipeline",
-                run_config=content_config
-            )
-            print(f"✅ Full legal job submitted with run ID: {result.run_id}")
+            if self.has_remote_connection:
+                try:
+                    result = self.client.submit_job_execution(
+                        job_name="legal_full_pipeline",
+                        repository_location_name="local_ingestion",
+                        repository_name="__repository__",
+                        run_config=content_config,
+                    )
+                    if hasattr(result, "run_id"):
+                        print(
+                            f"✅ Full legal job submitted with run ID: {result.run_id}"
+                        )
+                    elif isinstance(result, str):
+                        print(f"✅ Full legal job submitted with run ID: {result}")
+                    else:
+                        print(f"✅ Full legal job submitted successfully: {result}")
+                except Exception as e:
+                    print(f"❌ Failed to submit job: {e}")
+            else:
+                print("❌ No remote connection available.")
         else:
             # For assets, fall back to local materialize if instance available
             if self.instance:
@@ -313,7 +281,9 @@ class PipelineRunner:
                 )
                 print(f"✅ Materialized all legal assets successfully")
             else:
-                print("⚠️  Asset materialization requires local Dagster instance. Use --use-job for remote execution.")
+                print(
+                    "⚠️  Asset materialization requires local Dagster instance. Use --use-job for remote execution."
+                )
 
     def run_energy(self, args):
         """Run energy pipeline"""
@@ -353,7 +323,7 @@ def create_parser():
         epilog="""
             Examples:
             # Run legal content pipeline with custom config
-            python run.py legal-content --worker-memory 1024 --temp-storage s3a://my-temp/legal
+            uv run -m run legal-content --worker-memory 1024 --temp-storage s3a://temp/legal/
 
             # Run only discovery step for metadata
             python run.py legal-metadata --step discovery
@@ -368,11 +338,17 @@ def create_parser():
 
     # Global arguments
     parser.add_argument(
-        "--dagster-url", 
+        "--dagster-url",
         default="http://localhost:3000",
-        help="Dagster web server URL (default: http://localhost:3000)"
+        help="Dagster web server URL (default: http://localhost:3000)",
     )
-    
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=60,
+        help="Timeout for Dagster operations in seconds (default: 60)",
+    )
+
     subparsers = parser.add_subparsers(dest="command", help="Pipeline commands")
 
     # Legal content pipeline
@@ -513,7 +489,7 @@ def main():
         parser.print_help()
         sys.exit(1)
 
-    runner = PipelineRunner(dagster_url=args.dagster_url)
+    runner = PipelineRunner(dagster_url=args.dagster_url, timeout=args.timeout)
 
     try:
         if args.command == "legal-content":

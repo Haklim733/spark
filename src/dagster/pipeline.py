@@ -19,6 +19,26 @@ from dagster import (
 from src.utils.session import create_spark_session, SparkVersion
 from src.utils.pipeline import PipelineConfig, MemoryAwareELTPipeline, DataTransformer
 from src.utils.logger import generate_job_id
+from src.utils.metrics import (
+    Operation,
+    OperationMetric,
+    OperationStatus,
+    ErrorCode,
+)
+
+
+def safe_int(value) -> int:
+    """Safely convert value to Python int, handling numpy types"""
+    if hasattr(value, 'item'):  # numpy scalar
+        return int(value.item())
+    return int(value)
+
+
+def safe_float(value) -> float:
+    """Safely convert value to Python float, handling numpy types"""
+    if hasattr(value, 'item'):  # numpy scalar
+        return float(value.item())
+    return float(value)
 
 
 class PipelineAssetConfig(Config):
@@ -111,10 +131,10 @@ class GenericPipelineAssets:
                 return MaterializeResult(
                     metadata={
                         "files_count": MetadataValue.int(
-                            discovery_result["total_files"]
+                            safe_int(discovery_result["total_files"])
                         ),
                         "file_pattern": MetadataValue.text(config.file_path_pattern),
-                        "execution_time_seconds": MetadataValue.float(execution_time),
+                        "execution_time_seconds": MetadataValue.float(safe_float(execution_time)),
                         "job_id": MetadataValue.text(job_id),
                         "transformer": MetadataValue.text(
                             transformer.get_transformation_name()
@@ -184,23 +204,23 @@ class GenericPipelineAssets:
                     value=job_metrics,
                     metadata={
                         "records_processed": MetadataValue.int(
-                            job_metrics.get("processing_state", {}).get(
+                            safe_int(job_metrics.get("processing_state", {}).get(
                                 "total_records_processed", 0
-                            )
+                            ))
                         ),
                         "job_id": MetadataValue.text(job_id),
                         "processing_approach": MetadataValue.text(
                             job_metrics.get("processing_approach", "unknown")
                         ),
                         "successful_partitions": MetadataValue.int(
-                            job_metrics.get("processing_state", {}).get(
+                            safe_int(job_metrics.get("processing_state", {}).get(
                                 "successful_partitions", 0
-                            )
+                            ))
                         ),
                         "total_partitions": MetadataValue.int(
-                            job_metrics.get("processing_state", {}).get(
+                            safe_int(job_metrics.get("processing_state", {}).get(
                                 "total_partitions", 0
-                            )
+                            ))
                         ),
                     },
                 )
@@ -239,35 +259,103 @@ class GenericPipelineAssets:
             upstream_metadata = (
                 processing_event.dagster_event.event_specific_data.materialization.metadata
             )
-            expected_records = upstream_metadata.get(
+            expected_records = safe_int(upstream_metadata.get(
                 "records_processed", MetadataValue.int(0)
-            ).value
-
-            # For now, assume records were written successfully if processing completed
-            # In a real implementation, you might query the target table to verify
-            records_written = expected_records
-
-            # Simple validation: check if records were written successfully
+            ).value)
+            
             processing_approach = upstream_metadata.get(
                 "processing_approach", MetadataValue.text("unknown")
             ).value
-            validation_passed = (
-                records_written > 0 and records_written == expected_records
-            )
+
+            # Use the integrated WAP branch validation method
+            try:
+                spark = create_spark_session(
+                    spark_version=SparkVersion.SPARK_CONNECT_3_5,
+                    app_name=f"{config.app_name_prefix}_{asset_name}_validation",
+                    catalog="iceberg",
+                )
+                
+                # Create a pipeline instance to use the validation method
+                pipeline_config = PipelineConfig(
+                    namespace=config.namespace,
+                    table_name=config.table_name,
+                    file_path_pattern="dummy",  # Not used for validation
+                    app_name=f"{config.app_name_prefix}_{asset_name}_validation",
+                    batch_id=time.strftime("%Y%m%d"),
+                )
+                
+                # Use a dummy transformer since we're only validating
+                from src.utils.transformers import LegalMetadataTransformer
+                dummy_transformer = LegalMetadataTransformer()
+                pipeline = MemoryAwareELTPipeline(pipeline_config, dummy_transformer)
+                
+                # Perform WAP branch validation using the integrated method
+                validation_passed = pipeline.validate_wap_branch(
+                    spark=spark,
+                    expected_count=expected_records,
+                    batch_date=time.strftime("%Y%m%d")
+                )
+                
+                # Get actual count for metadata (re-query for consistency)
+                table_full_name = f"{config.namespace}.{config.table_name}"
+                staging_branch_table = f"{table_full_name}.branch_staging_{time.strftime('%Y%m%d')}"
+                
+                try:
+                    actual_count_df = spark.sql(f"SELECT COUNT(*) as record_count FROM {staging_branch_table}")
+                    records_written = safe_int(actual_count_df.collect()[0]["record_count"])
+                    table_exists = True
+                    logger.info(f"📊 WAP branch validation result: {records_written} records, validation {'passed' if validation_passed else 'failed'}")
+                except Exception as count_error:
+                    # Try main table for count
+                    try:
+                        actual_count_df = spark.sql(f"SELECT COUNT(*) as record_count FROM {table_full_name}")
+                        records_written = safe_int(actual_count_df.collect()[0]["record_count"])
+                        table_exists = True
+                        logger.info(f"📊 Main table fallback: {records_written} records, validation {'passed' if validation_passed else 'failed'}")
+                    except:
+                        records_written = 0
+                        table_exists = False
+                        validation_passed = False
+                
+            except Exception as spark_error:
+                logger.error(f"❌ Could not create Spark session for validation: {spark_error}")
+                records_written = 0
+                table_exists = False
+                validation_passed = False
+            finally:
+                try:
+                    spark.stop()
+                except:
+                    pass
+
+            # validation_passed is already set by the pipeline.validate_wap_branch method
+
+            # Detailed logging
+            if not table_exists:
+                logger.error(f"❌ Validation failed: Table {config.namespace}.{config.table_name} is not accessible")
+            elif records_written == 0:
+                logger.error(f"❌ Validation failed: No records found in table")
+            elif records_written != expected_records:
+                logger.error(f"❌ Validation failed: Record count mismatch")
+                logger.error(f"   Expected: {expected_records}, Found: {records_written}")
+            else:
+                logger.info(f"✅ Validation passed: {records_written} records match expected count")
 
             logger.info(
-                f"✅ Validation status: {'passed' if validation_passed else 'failed'}"
+                f"📊 Validation summary - Expected: {expected_records}, Actual: {records_written}, Status: {'PASSED' if validation_passed else 'FAILED'}"
             )
-            logger.info(f"📊 Expected: {expected_records}, Written: {records_written}")
 
             return MaterializeResult(
                 metadata={
                     "validation_status": MetadataValue.text(
                         "passed" if validation_passed else "failed"
                     ),
-                    "expected_records": MetadataValue.int(expected_records),
-                    "actual_records": MetadataValue.int(records_written),
+                    "expected_records": MetadataValue.int(safe_int(expected_records)),
+                    "actual_records": MetadataValue.int(safe_int(records_written)),
                     "processing_approach": MetadataValue.text(processing_approach),
+                    "table_exists": MetadataValue.bool(table_exists),
+                    "table_name": MetadataValue.text(f"{config.namespace}.{config.table_name}"),
+                    "record_count_match": MetadataValue.bool(records_written == expected_records),
                 }
             )
 
@@ -296,34 +384,49 @@ class GenericPipelineAssets:
             validation_results = {}
 
             for validation_asset_name in validation_asset_names:
-                validation_event = context.instance.get_latest_materialization_event(
-                    context.asset_key_for_input(validation_asset_name)
-                )
-
-                if validation_event:
-                    metadata = (
-                        validation_event.dagster_event.event_specific_data.materialization.metadata
+                try:
+                    validation_event = context.instance.get_latest_materialization_event(
+                        context.asset_key_for_input(validation_asset_name)
                     )
-                    validation_status = metadata.get(
-                        "validation_status", MetadataValue.text("failed")
-                    ).value
-                    actual_records = metadata.get(
-                        "actual_records", MetadataValue.int(0)
-                    ).value
 
-                    validation_results[validation_asset_name] = {
-                        "status": validation_status,
-                        "records": actual_records,
-                    }
+                    if validation_event:
+                        metadata = (
+                            validation_event.dagster_event.event_specific_data.materialization.metadata
+                        )
+                        validation_status = metadata.get(
+                            "validation_status", MetadataValue.text("failed")
+                        ).value
+                        
+                        # Safely get actual_records with better error handling
+                        try:
+                            actual_records_metadata = metadata.get("actual_records", MetadataValue.int(0))
+                            actual_records = safe_int(actual_records_metadata.value)
+                        except (AttributeError, TypeError, ValueError) as e:
+                            logger.warning(f"Could not parse actual_records for {validation_asset_name}: {e}")
+                            actual_records = 0
 
-                    total_records += actual_records
-                    if validation_status != "passed":
+                        validation_results[validation_asset_name] = {
+                            "status": validation_status,
+                            "records": actual_records,
+                        }
+
+                        total_records += actual_records
+                        if validation_status != "passed":
+                            all_passed = False
+                    else:
+                        logger.warning(f"No materialization event found for {validation_asset_name}")
                         all_passed = False
-                else:
+                        validation_results[validation_asset_name] = {
+                            "status": "failed",
+                            "records": 0,
+                        }
+                except Exception as e:
+                    logger.error(f"Error processing validation asset {validation_asset_name}: {e}")
                     all_passed = False
                     validation_results[validation_asset_name] = {
-                        "status": "failed",
+                        "status": "error",
                         "records": 0,
+                        "error": str(e)
                     }
 
             pipeline_status = "passed" if all_passed else "failed"
@@ -355,9 +458,9 @@ class GenericPipelineAssets:
             return MaterializeResult(
                 metadata={
                     "pipeline_status": MetadataValue.text(pipeline_status),
-                    "total_records": MetadataValue.int(total_records),
-                    "assets_validated": MetadataValue.int(len(validation_asset_names)),
-                    "execution_time_seconds": MetadataValue.float(execution_time),
+                    "total_records": MetadataValue.int(safe_int(total_records)),
+                    "assets_validated": MetadataValue.int(safe_int(len(validation_asset_names))),
+                    "execution_time_seconds": MetadataValue.float(safe_float(execution_time)),
                     "validation_results": MetadataValue.json(validation_results),
                 }
             )

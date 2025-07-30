@@ -4,12 +4,10 @@ Dagster Assets for Spark Log Parsing Pipeline
 Comprehensive log discovery, parsing, correlation, and Iceberg storage
 """
 
-import io
-import contextlib
 import time
 import os
 import signal
-from typing import Optional, Dict, List
+from typing import Optional
 
 from dagster import (
     asset,
@@ -21,7 +19,6 @@ from dagster import (
     AssetKey,
 )
 
-# FIXED: Import LogParser instead of SparkLogParser
 from src.utils.log_parser import LogParser
 from src.utils.session import create_spark_session, SparkVersion
 
@@ -99,9 +96,12 @@ def spark_log_files_discovered(
             else:
                 logger.error("❌ No log directories found in any expected location")
 
-        # FIXED: Use LogParser instead of SparkLogParser
+        job_id = f"log_discovery_{int(time.time())}"
+
         log_parser = LogParser(
-            spark_logs_dir=config.spark_logs_dir, dagster_run_id=context.run_id
+            job_id=job_id,
+            spark_logs_dir=config.spark_logs_dir,
+            dagster_run_id=context.run_id,
         )
 
         # Discover all log files
@@ -350,8 +350,13 @@ def spark_logs_uploaded_to_iceberg(
                 logger.info(f"   Files: {files}")
 
         # FIXED: Use LogParser instead of SparkLogParser
+
+        job_id = f"log_discovery_{int(time.time())}"
+
         log_parser = LogParser(
-            spark_logs_dir=config.spark_logs_dir, dagster_run_id=context.run_id
+            job_id=job_id,
+            spark_logs_dir=config.spark_logs_dir,
+            dagster_run_id=context.run_id,
         )
 
         all_parsed_logs = []

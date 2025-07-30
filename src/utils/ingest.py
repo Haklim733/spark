@@ -23,12 +23,9 @@ from pyspark.sql.functions import (
     min as spark_min,
     concat_ws,
     expr,
-    coalesce,
     sum,
-    udf,
 )
 from pyspark.sql.types import (
-    BooleanType,
     StructType,
     StructField,
     StringType,
@@ -44,6 +41,7 @@ from src.utils.metrics import (
     OperationStatus,
     ErrorCode,
 )
+import hashlib
 
 
 class InsertMode(Enum):
@@ -300,15 +298,11 @@ def check_table_exists(
         tables = spark.sql(f"SHOW TABLES IN {namespace}")
         table_list = [row.tableName for row in tables.collect()]
 
-        # Get distributed context for debugging
-        try:
-            spark_context = spark.sparkContext
-            distributed_context = {
-                "spark_app_id": spark_context.applicationId,
-                "default_parallelism": spark_context.defaultParallelism,
-            }
-        except:
-            distributed_context = {}
+        # Get distributed context for debugging (Spark Connect compatible)
+        distributed_context = {
+            "spark_app_name": spark.conf.get("spark.app.name", "unknown"),
+            "spark_sql_execution_id": spark.conf.get("spark.sql.execution.id", "unknown"),
+        }
 
         if table_name in table_list:
             print(f"✅ Table exists: {full_table_name}")
@@ -361,15 +355,11 @@ def load_validation(
 
         assert total_count == count, "Total count does not match"
 
-        # Get distributed context for debugging
-        try:
-            spark_context = spark.sparkContext
-            distributed_context = {
-                "spark_app_id": spark_context.applicationId,
-                "default_parallelism": spark_context.defaultParallelism,
-            }
-        except:
-            distributed_context = {}
+        # Get distributed context for debugging (Spark Connect compatible)
+        distributed_context = {
+            "spark_app_name": spark.conf.get("spark.app.name", "unknown"),
+            "spark_sql_execution_id": spark.conf.get("spark.sql.execution.id", "unknown"),
+        }
 
         logger.log(
             Operation.TABLE_VALIDATION.value,
@@ -384,15 +374,11 @@ def load_validation(
         return True
 
     except Exception as e:
-        # Get distributed context for error case too
-        try:
-            spark_context = spark.sparkContext
-            distributed_context = {
-                "spark_app_id": spark_context.applicationId,
-                "default_parallelism": spark_context.defaultParallelism,
-            }
-        except:
-            distributed_context = {}
+        # Get distributed context for error case too (Spark Connect compatible)
+        distributed_context = {
+            "spark_app_name": spark.conf.get("spark.app.name", "unknown"),
+            "spark_sql_execution_id": spark.conf.get("spark.sql.execution.id", "unknown"),
+        }
 
         logger.log(
             Operation.TABLE_VALIDATION.value,
@@ -869,8 +855,7 @@ def discover_partitions_size_based(
         # Store partition mapping for later use
         partition_mapping = {p["partition_id"]: p["files"] for p in partitions}
 
-        # Cache this mapping (you could store in temp table or broadcast variable)
-        spark.sparkContext.setLocalProperty("partition_mapping", str(partition_mapping))
+        # Note: This function appears to be deprecated - removing sparkContext usage
 
         partition_ids = [p["partition_id"] for p in partitions]
 
@@ -1380,10 +1365,8 @@ def process_partition_size_based(
     Resilient size-based partition processing with file-level error handling
     """
     try:
-        # Retrieve partition mapping from SparkContext
-        partition_mapping_str = spark.sparkContext.getLocalProperty("partition_mapping")
-        if not partition_mapping_str:
-            raise Exception("Partition mapping not found in SparkContext")
+        # Note: This function appears to be deprecated - removing sparkContext dependency
+        raise Exception("This function requires sparkContext which is not available in Spark Connect. Use checkpoint-based partitioning instead.")
 
         partition_mapping = eval(
             partition_mapping_str
@@ -2434,576 +2417,160 @@ def discover_files(
 def create_partitions(
     files_with_sizes_df: DataFrame,
     max_partition_memory_mb: int = 750,
-    processing_overhead_factor: float = 3.0,  # Processing uses 3x raw file size
+    processing_overhead_factor: float = 3.0,
     spark: SparkSession = None,
     logger: Optional[Logger] = None,
-    target_partition_count: Optional[
-        int
-    ] = None,  # Target number of partitions for cluster optimization
-) -> List[List[str]]:
+    target_partition_count: Optional[int] = None,
+    partition_seed: str = "default_seed",
+    namespace: str = "default",
+    table_name: str = "default",
+    batch_id: str = "default",
+    checkpoint_base_path: str = "s3a://temp/checkpoints",
+) -> tuple[List[str], Dict[str, List[str]]]:
     """
-    Create memory-safe partitions based on actual file sizes
+    Create deterministic checkpoint-based partitions with persistent manifest
+
+    This creates a manifest file that persists partition mappings, enabling:
+    - Consistent file grouping across runs
+    - Incremental processing of only changed partitions
+    - Resume capability after failures
+    - Audit trail of partition assignments
 
     Args:
-        files_with_sizes_df: DataFrame from discover_files_with_sizes()
-        max_partition_memory_mb: Maximum memory per partition (worker constraint)
-        processing_overhead_factor: Multiplier for processing memory overhead
+        files_with_sizes_df: DataFrame with file paths and sizes
+        max_partition_memory_mb: Maximum memory per partition
+        processing_overhead_factor: Memory overhead multiplier
+        spark: Spark session
+        logger: Optional logger
+        target_partition_count: Target number of partitions
+        partition_seed: Seed for deterministic partitioning
+        namespace: Database namespace for manifest path
+        table_name: Table name for manifest path
+        batch_id: Batch ID for manifest path
+        checkpoint_base_path: Base path for checkpoint manifests
 
     Returns:
-        List of partitions, where each partition is a list of file paths
+        List of deterministic partition IDs
     """
-
-    partitioning_start_time = time.time()
-
     try:
+        from src.utils.checkpoint_manifest import CheckpointManifestManager
+
         if logger:
             logger.log(
-                "memory_aware_partitioning_started",
+                "checkpoint_manifest_partitioning_started",
                 "info",
                 {
-                    "max_partition_memory_mb": max_partition_memory_mb,
-                    "processing_overhead_factor": processing_overhead_factor,
+                    "namespace": namespace,
+                    "table_name": table_name,
+                    "batch_id": batch_id,
+                    "partition_seed": partition_seed,
+                    "checkpoint_base_path": checkpoint_base_path,
                 },
             )
 
-        files_info = (
-            files_with_sizes_df.select("path", "size_mb").orderBy("size_mb").collect()
-        )  # Order by size for better packing
+        # Initialize manifest manager
+        manifest_manager = CheckpointManifestManager(
+            spark=spark, base_checkpoint_path=checkpoint_base_path, logger=logger
+        )
 
-        if not files_info:
-            if logger:
-                logger.log("no_files_for_partitioning", "warning", {})
-            return []
+        # Try to load existing manifest
+        existing_manifest = manifest_manager.load_manifest(
+            namespace, table_name, batch_id
+        )
 
-        partitions = []
-        current_partition = []
-        current_partition_memory = 0.0
-
-        for file_info in files_info:
-            file_path = file_info.path
-            file_size_mb = file_info.size_mb or 0.1  # Minimum 0.1MB for empty files
-
-            # Calculate estimated memory usage during processing
-            estimated_memory_mb = file_size_mb * processing_overhead_factor
-
-            # Check if this file would exceed partition memory limit
-            if (
-                current_partition_memory + estimated_memory_mb > max_partition_memory_mb
-                and current_partition
-            ):  # Don't create empty partitions
-
-                # Start new partition
-                partitions.append(current_partition)
-                current_partition = [file_path]
-                current_partition_memory = estimated_memory_mb
-
-            else:
-                # Add to current partition
-                current_partition.append(file_path)
-                current_partition_memory += estimated_memory_mb
-
-        # Add the final partition
-        if current_partition:
-            partitions.append(current_partition)
-
-        # Calculate statistics
-        total_files = len(files_info)
-        total_partitions = len(partitions)
-        partition_sizes = [len(p) for p in partitions]
-
-        partitioning_time = int((time.time() - partitioning_start_time) * 1000)
-
-        if logger:
-            logger.log(
-                "memory_aware_partitioning_completed",
-                "info",
-                {
-                    "total_files": total_files,
-                    "total_partitions": total_partitions,
-                    "avg_files_per_partition": (
-                        total_files / total_partitions if total_partitions > 0 else 0
-                    ),
-                    "min_files_per_partition": (
-                        min(partition_sizes) if partition_sizes else 0
-                    ),
-                    "max_files_per_partition": (
-                        max(partition_sizes) if partition_sizes else 0
-                    ),
-                    "max_partition_memory_mb": max_partition_memory_mb,
-                    "partitioning_time_ms": partitioning_time,
-                    "partition_size_distribution": partition_sizes[
-                        :10
-                    ],  # First 10 for logging
-                },
-            )
-
-        return partitions
-
-    except Exception as e:
-        partitioning_time = int((time.time() - partitioning_start_time) * 1000)
-
-        if logger:
-            logger.log(
-                "memory_aware_partitioning_failed",
-                "error",
-                {"error": str(e), "partitioning_time_ms": partitioning_time},
-            )
-        raise
-
-
-def create_partition_metadata(
-    files_with_sizes_df: DataFrame,
-    memory_safe_partitions: List[List[str]],
-    processing_overhead_factor: float,
-    logger: Optional[Logger] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Create metadata for memory-aware partitions
-    Enhanced with robust error handling and validation
-    """
-
-    metadata_start_time = time.time()
-
-    try:
-        if logger:
-            logger.log(
-                "partition_metadata_creation_started",
-                "info",
-                {
-                    "total_partitions": len(memory_safe_partitions),
-                    "processing_overhead_factor": processing_overhead_factor,
-                },
-            )
-
-        # VALIDATION: Check inputs
-        if files_with_sizes_df is None:
-            raise ValueError("files_with_sizes_df cannot be None")
-
-        if not memory_safe_partitions:
-            if logger:
-                logger.log("no_partitions_provided", "warning", {})
-            return []
-
-        # VALIDATION: Check if the DataFrame has data and expected columns
-        try:
-            total_files_available = files_with_sizes_df.count()
-            if total_files_available == 0:
-                if logger:
-                    logger.log("no_files_in_dataframe", "warning", {})
-                return []
-
-            # Verify required columns exist
-            required_columns = {"path", "size_mb"}
-            actual_columns = set(files_with_sizes_df.columns)
-            missing_columns = required_columns - actual_columns
-
-            if missing_columns:
-                raise ValueError(
-                    f"Missing required columns in files_with_sizes_df: {missing_columns}"
-                )
-
-        except Exception as validation_error:
+        if existing_manifest:
             if logger:
                 logger.log(
-                    "dataframe_validation_failed",
-                    "error",
-                    {
-                        "error": str(validation_error),
-                        "available_columns": getattr(
-                            files_with_sizes_df, "columns", "unknown"
-                        ),
-                    },
-                )
-            raise
-
-        partition_metadata = []
-
-        for idx, partition_files in enumerate(memory_safe_partitions):
-            partition_id = f"memory_partition_{idx}"
-
-            try:
-                # VALIDATION: Check partition has files
-                if not partition_files:
-                    if logger:
-                        logger.log(
-                            "empty_partition_skipped",
-                            "warning",
-                            {"partition_id": partition_id},
-                        )
-                    continue
-
-                # Enhanced filtering logic with validation
-                if len(partition_files) > 1000:
-                    # For very large partitions, use broadcast variable
-                    from pyspark.sql import SparkSession
-
-                    spark = SparkSession.getActiveSession()
-                    if spark is None:
-                        raise RuntimeError("No active SparkSession found")
-
-                    broadcast_files = spark.sparkContext.broadcast(set(partition_files))
-
-                    def is_in_partition(file_path):
-                        if file_path is None:
-                            return False
-                        return file_path in broadcast_files.value
-
-                    is_in_partition_udf = udf(is_in_partition, BooleanType())
-                    partition_files_df = files_with_sizes_df.filter(
-                        is_in_partition_udf(col("path"))
-                    )
-                else:
-                    # Use isin() for smaller lists (more efficient)
-                    # VALIDATION: Filter out None values from partition_files
-                    valid_partition_files = [
-                        f for f in partition_files if f is not None
-                    ]
-                    if not valid_partition_files:
-                        if logger:
-                            logger.log(
-                                "partition_no_valid_files",
-                                "warning",
-                                {
-                                    "partition_id": partition_id,
-                                    "total_files": len(partition_files),
-                                },
-                            )
-                        continue
-
-                    partition_files_df = files_with_sizes_df.filter(
-                        col("path").isin(valid_partition_files)
-                    )
-
-                # VALIDATION: Check if any files were found for this partition
-                partition_file_count = partition_files_df.count()
-                if partition_file_count == 0:
-                    if logger:
-                        logger.log(
-                            "partition_no_matching_files",
-                            "warning",
-                            {
-                                "partition_id": partition_id,
-                                "files_in_partition": len(partition_files),
-                                "sample_files": partition_files[
-                                    :3
-                                ],  # Log first 3 for debugging
-                            },
-                        )
-
-                    # Create fallback metadata for empty partition
-                    partition_metadata.append(
-                        {
-                            "partition_id": partition_id,
-                            "file_paths": partition_files,
-                            "file_count": 0,
-                            "total_size_mb": 0.0,
-                            "avg_size_mb": 0.0,
-                            "estimated_memory_mb": 0.0,
-                        }
-                    )
-                    continue
-
-                # ENHANCED: Safe aggregation with validation
-                try:
-                    partition_stats_result = partition_files_df.select(
-                        count("*").cast("int").alias("file_count"),
-                        coalesce(sum(col("size_mb").cast("double")), lit(0.0))
-                        .cast("double")
-                        .alias("total_size_mb"),
-                        coalesce(avg(col("size_mb").cast("double")), lit(0.0))
-                        .cast("double")
-                        .alias("avg_size_mb"),
-                    ).collect()
-
-                    # VALIDATION: Ensure we got results
-                    if not partition_stats_result:
-                        raise RuntimeError("Aggregation returned no results")
-
-                    partition_stats = partition_stats_result[0]
-
-                except Exception as aggregation_error:
-                    if logger:
-                        logger.log(
-                            "partition_aggregation_failed",
-                            "error",
-                            {
-                                "partition_id": partition_id,
-                                "error": str(aggregation_error),
-                                "error_type": type(aggregation_error).__name__,
-                                "partition_file_count": partition_file_count,
-                            },
-                        )
-
-                    # Create fallback metadata
-                    partition_metadata.append(
-                        {
-                            "partition_id": partition_id,
-                            "file_paths": partition_files,
-                            "file_count": len(partition_files),
-                            "total_size_mb": 0.0,  # Fallback
-                            "avg_size_mb": 0.0,  # Fallback
-                            "estimated_memory_mb": len(partition_files)
-                            * 1.0
-                            * processing_overhead_factor,
-                        }
-                    )
-                    continue
-
-                # ENHANCED: Safe type conversion with validation
-                try:
-                    file_count = (
-                        int(partition_stats.file_count)
-                        if partition_stats.file_count is not None
-                        else 0
-                    )
-                    total_size_mb = (
-                        float(partition_stats.total_size_mb)
-                        if partition_stats.total_size_mb is not None
-                        else 0.0
-                    )
-                    avg_size_mb = (
-                        float(partition_stats.avg_size_mb)
-                        if partition_stats.avg_size_mb is not None
-                        else 0.0
-                    )
-
-                    # VALIDATION: Sanity check the values
-                    if file_count < 0:
-                        file_count = 0
-                    if total_size_mb < 0:
-                        total_size_mb = 0.0
-                    if avg_size_mb < 0:
-                        avg_size_mb = 0.0
-
-                except (ValueError, TypeError, AttributeError) as conversion_error:
-                    if logger:
-                        logger.log(
-                            "partition_stats_conversion_failed",
-                            "error",
-                            {
-                                "partition_id": partition_id,
-                                "error": str(conversion_error),
-                                "raw_stats": str(partition_stats),
-                            },
-                        )
-
-                    # Use fallback values
-                    file_count = len(partition_files)
-                    total_size_mb = 0.0
-                    avg_size_mb = 0.0
-
-                partition_metadata.append(
-                    {
-                        "partition_id": partition_id,
-                        "file_paths": partition_files,
-                        "file_count": file_count,
-                        "total_size_mb": total_size_mb,
-                        "avg_size_mb": avg_size_mb,
-                        "estimated_memory_mb": total_size_mb
-                        * processing_overhead_factor,
-                    }
-                )
-
-                if logger:
-                    logger.log(
-                        "partition_metadata_created",
-                        "debug",
-                        {
-                            "partition_id": partition_id,
-                            "file_count": file_count,
-                            "total_size_mb": total_size_mb,
-                            "estimated_memory_mb": total_size_mb
-                            * processing_overhead_factor,
-                        },
-                    )
-
-            except Exception as partition_error:
-                # Log specific partition error with more context
-                if logger:
-                    logger.log(
-                        "partition_metadata_creation_error",
-                        "error",
-                        {
-                            "partition_id": partition_id,
-                            "partition_file_count": len(partition_files),
-                            "error": str(partition_error),
-                            "error_type": type(partition_error).__name__,
-                            "sample_partition_files": (
-                                partition_files[:3] if partition_files else []
-                            ),
-                        },
-                    )
-
-                # Create fallback metadata for failed partition
-                partition_metadata.append(
-                    {
-                        "partition_id": partition_id,
-                        "file_paths": partition_files,
-                        "file_count": len(partition_files),
-                        "total_size_mb": 0.0,  # Fallback
-                        "avg_size_mb": 0.0,  # Fallback
-                        "estimated_memory_mb": len(partition_files)
-                        * 1.0
-                        * processing_overhead_factor,  # Estimate 1MB per file
-                    }
-                )
-
-        metadata_time = int((time.time() - metadata_start_time) * 1000)
-
-        # ENHANCED: Safe summary calculations with validation
-        try:
-            # Validate partition_metadata structure before calculations
-            valid_partitions = []
-            for p in partition_metadata:
-                if isinstance(p, dict) and all(
-                    key in p for key in ["file_count", "total_size_mb"]
-                ):
-                    valid_partitions.append(p)
-                else:
-                    if logger:
-                        logger.log(
-                            "invalid_partition_metadata_skipped",
-                            "warning",
-                            {
-                                "partition_data": str(p)[:200],  # Truncate for logging
-                                "missing_keys": (
-                                    [
-                                        k
-                                        for k in ["file_count", "total_size_mb"]
-                                        if k not in p
-                                    ]
-                                    if isinstance(p, dict)
-                                    else "not_dict"
-                                ),
-                            },
-                        )
-
-            # Safe calculations with type checking and fallbacks
-            total_partitions = len(valid_partitions)
-
-            # Calculate total files with type safety
-            total_files = 0
-            for p in valid_partitions:
-                file_count = p.get("file_count", 0)
-                if isinstance(file_count, (int, float)) and not isinstance(
-                    file_count, bool
-                ):
-                    total_files += int(file_count)
-                else:
-                    if logger:
-                        logger.log(
-                            "invalid_file_count_skipped",
-                            "debug",
-                            {
-                                "partition_id": p.get("partition_id", "unknown"),
-                                "file_count_value": file_count,
-                                "file_count_type": type(file_count).__name__,
-                            },
-                        )
-
-            # Calculate total size with type safety
-            total_size_mb = 0.0
-            for p in valid_partitions:
-                size_mb = p.get("total_size_mb", 0.0)
-                if isinstance(size_mb, (int, float)) and not isinstance(size_mb, bool):
-                    total_size_mb += float(size_mb)
-                else:
-                    if logger:
-                        logger.log(
-                            "invalid_size_mb_skipped",
-                            "debug",
-                            {
-                                "partition_id": p.get("partition_id", "unknown"),
-                                "size_mb_value": size_mb,
-                                "size_mb_type": type(size_mb).__name__,
-                            },
-                        )
-
-            if logger:
-                logger.log(
-                    "partition_metadata_creation_completed",
+                    "checkpoint_manifest_found",
                     "info",
                     {
-                        "total_partitions": total_partitions,
-                        "total_files": total_files,
-                        "total_size_mb": total_size_mb,
-                        "metadata_creation_time_ms": metadata_time,
-                        "valid_partitions": len(valid_partitions),
-                        "skipped_partitions": len(partition_metadata)
-                        - len(valid_partitions),
+                        "existing_partitions": len(existing_manifest.partitions),
+                        "created_at": existing_manifest.created_at,
+                        "seed_match": existing_manifest.partition_seed
+                        == partition_seed,
                     },
                 )
 
-        except Exception as summary_error:
-            # Fallback logging if summary calculations fail
-            if logger:
-                logger.log(
-                    "partition_metadata_summary_failed",
-                    "error",
-                    {
-                        "summary_error": str(summary_error),
-                        "summary_error_type": type(summary_error).__name__,
-                        "raw_partition_count": len(partition_metadata),
-                        "metadata_creation_time_ms": metadata_time,
-                    },
-                )
-                # Try minimal logging
-                try:
+            # If seed matches, we can reuse the manifest
+            if existing_manifest.partition_seed == partition_seed:
+                if logger:
                     logger.log(
-                        "partition_metadata_creation_completed_minimal",
+                        "checkpoint_manifest_reused",
                         "info",
-                        {
-                            "total_partitions": len(partition_metadata),
-                            "metadata_creation_time_ms": metadata_time,
-                        },
+                        {"partitions_count": len(existing_manifest.partitions)},
                     )
-                except:
-                    pass  # Give up on logging if even minimal logging fails
 
-        return partition_metadata
+                # Store partition mapping for distributed processing
+                partition_mapping = {
+                    pid: pinfo.files
+                    for pid, pinfo in existing_manifest.partitions.items()
+                }
+                # Return both partition IDs and the mapping
+                return list(existing_manifest.partitions.keys()), partition_mapping
 
-    except Exception as e:
-        metadata_time = int((time.time() - metadata_start_time) * 1000)
+        # Create new manifest
+        if logger:
+            logger.log(
+                "checkpoint_manifest_creating_new",
+                "info",
+                {
+                    "reason": (
+                        "no_existing_manifest"
+                        if not existing_manifest
+                        else "seed_mismatch"
+                    )
+                },
+            )
+
+        new_manifest = manifest_manager.create_manifest(
+            files_with_sizes_df=files_with_sizes_df,
+            namespace=namespace,
+            table_name=table_name,
+            batch_id=batch_id,
+            partition_seed=partition_seed,
+            max_partition_memory_mb=max_partition_memory_mb,
+            processing_overhead_factor=processing_overhead_factor,
+            target_partition_count=target_partition_count,
+        )
+
+        # Save manifest to persistent storage
+        manifest_path = manifest_manager.save_manifest(new_manifest)
+
+        # Store partition mapping for distributed processing  
+        partition_mapping = {
+            pid: pinfo.files for pid, pinfo in new_manifest.partitions.items()
+        }
 
         if logger:
             logger.log(
-                "partition_metadata_creation_failed",
-                "error",
+                "checkpoint_manifest_partitioning_completed",
+                "info",
                 {
-                    "error": str(e),
-                    "error_type": type(e).__name__,
-                    "total_partitions": (
-                        len(memory_safe_partitions) if memory_safe_partitions else 0
-                    ),
-                    "metadata_creation_time_ms": metadata_time,
-                    "input_validation": {
-                        "files_df_is_none": files_with_sizes_df is None,
-                        "partitions_count": (
-                            len(memory_safe_partitions) if memory_safe_partitions else 0
-                        ),
-                        "has_logger": logger is not None,
-                    },
-                    # ENHANCED: Add more debugging info
-                    "debug_info": {
-                        "partition_metadata_length": (
-                            len(partition_metadata)
-                            if "partition_metadata" in locals()
-                            else "not_created"
-                        ),
-                        "last_successful_partition": (
-                            partition_metadata[-1].get("partition_id")
-                            if "partition_metadata" in locals() and partition_metadata
-                            else "none"
-                        ),
-                    },
+                    "strategy": "checkpoint_manifest_based",
+                    "manifest_path": manifest_path,
+                    "total_partitions": len(new_manifest.partitions),
+                    "total_files": new_manifest.total_files,
+                    "total_size_mb": new_manifest.total_size_mb,
                 },
             )
-        raise Exception(f"Partition metadata creation failed: {str(e)}")
+
+        return list(new_manifest.partitions.keys()), partition_mapping
+
+    except Exception as e:
+        if logger:
+            logger.log(
+                "checkpoint_manifest_partitioning_failed",
+                "error",
+                {"error": str(e), "partition_seed": partition_seed},
+            )
+        raise Exception(f"Checkpoint manifest partitioning failed: {str(e)}")
+
+
 
 
 def create_partition_distribution_dataframe(
     spark: SparkSession,
-    partition_metadata: List[Dict[str, Any]],
+    partition_metadata: Dict[str, List[str]],
     logger: Optional[Logger] = None,
 ) -> DataFrame:
     """
@@ -3019,21 +2586,21 @@ def create_partition_distribution_dataframe(
                 {"total_partitions": len(partition_metadata)},
             )
 
-        # Convert partition metadata to rows for distribution
+        # Convert partition mapping to rows for distribution
         partition_rows = []
-        for partition_meta in partition_metadata:
+        for partition_id, file_paths in partition_metadata.items():
             # Serialize file paths as JSON string for DataFrame compatibility
             import json
 
-            file_paths_json = json.dumps(partition_meta["file_paths"])
+            file_paths_json = json.dumps(file_paths)
 
             partition_rows.append(
                 {
-                    "partition_id": partition_meta["partition_id"],
+                    "partition_id": partition_id,
                     "file_paths_json": file_paths_json,  # JSON string of file paths
-                    "file_count": partition_meta["file_count"],
-                    "total_size_mb": partition_meta["total_size_mb"],
-                    "estimated_memory_mb": partition_meta["estimated_memory_mb"],
+                    "file_count": len(file_paths),
+                    "total_size_mb": 0,  # Not needed for processing
+                    "estimated_memory_mb": 0,  # Not needed for processing
                 }
             )
 
@@ -3058,7 +2625,7 @@ def create_partition_distribution_dataframe(
 
 
 def standalone_partition_udf(partition_batch_df):
-    """Standalone UDF that gets parameters from broadcast variables"""
+    """Standalone UDF that gets parameters from function attributes"""
     import pandas as pd
     import json
     import time
@@ -3072,14 +2639,13 @@ def standalone_partition_udf(partition_batch_df):
         lit,
         current_timestamp,
     )
-    from pyspark.sql.types import StringType
 
-    # Get broadcast values
-    job_id = broadcast_job_id.value
-    temp_storage_path = broadcast_temp_path.value
-    fail_fast = broadcast_fail_fast.value
-    mode = broadcast_mode.value
-    extraction_rules = broadcast_extraction_rules.value
+    # Get parameters from function attributes (set by process_partitions_spark_connect_native)
+    job_id = getattr(standalone_partition_udf, 'job_id', 'unknown_job')
+    temp_storage_path = getattr(standalone_partition_udf, 'temp_storage_path', None)
+    fail_fast = getattr(standalone_partition_udf, 'fail_fast', True)
+    mode = getattr(standalone_partition_udf, 'mode', 'json')
+    extraction_rules = getattr(standalone_partition_udf, 'extraction_rules', {})
 
     local_spark = SparkSession.getActiveSession()
     worker_id = f"worker_{os.getpid()}_{int(time.time())}"
@@ -3204,14 +2770,14 @@ def process_partitions_with_mapinpandas(
             },
         )
 
-    # Broadcast the parameters to avoid capturing them in closure
-    broadcast_job_id = spark.sparkContext.broadcast(job_id)
-    broadcast_temp_path = spark.sparkContext.broadcast(temp_storage_path)
-    broadcast_fail_fast = spark.sparkContext.broadcast(fail_fast)
-    broadcast_mode = spark.sparkContext.broadcast(mode)
-    broadcast_extraction_rules = spark.sparkContext.broadcast(extraction_rules)
+    # Set function attributes to pass parameters (Spark Connect compatible)
+    standalone_partition_udf.job_id = job_id
+    standalone_partition_udf.temp_storage_path = temp_storage_path
+    standalone_partition_udf.fail_fast = fail_fast
+    standalone_partition_udf.mode = mode
+    standalone_partition_udf.extraction_rules = extraction_rules
 
-    # Execute with broadcast variables
+    # Execute with function attributes
     processing_results_df = partition_distribution_df.mapInPandas(
         standalone_partition_udf, schema=create_processing_result_schema()
     )
@@ -3326,7 +2892,12 @@ def process_partitions_spark_connect_native(
                 logger=logger,
             )
 
-            processed_df = processing_func(partition_df)
+            # Add memory-aware partition_id to DataFrame so transformer can access it
+            partition_df_with_id = partition_df.withColumn(
+                "memory_aware_partition_id", lit(partition_id)
+            )
+
+            processed_df = processing_func(partition_df_with_id)
 
             record_count = processed_df.count()
             output_path = None

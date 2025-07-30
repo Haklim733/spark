@@ -15,8 +15,6 @@ from pyspark.sql.functions import (
     input_file_name,
     regexp_extract,
     decode,
-    spark_partition_id,
-    monotonically_increasing_id,
 )
 
 from src.utils.pipeline import DataTransformer
@@ -63,7 +61,7 @@ class LegalMetadataTransformer(DataTransformer):
             
             # Audit fields
             lit(job_id).cast(StringType()).alias("job_id"),
-            spark_partition_id().cast(StringType()).alias("partition_id"),
+            col("memory_aware_partition_id").cast(StringType()).alias("partition_id"),
             current_timestamp().alias("loaded_at"),
             current_timestamp().alias("updated_at"),
         )
@@ -121,7 +119,7 @@ class LegalContentTransformer(DataTransformer):
             
             # Audit fields
             lit(job_id).cast(StringType()).alias("job_id"),
-            spark_partition_id().cast(StringType()).alias("partition_id"),
+            col("memory_aware_partition_id").cast(StringType()).alias("partition_id"),
             current_timestamp().alias("loaded_at"),
             current_timestamp().alias("updated_at"),
         )

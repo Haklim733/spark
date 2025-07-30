@@ -25,7 +25,6 @@ from src.utils.ingest import (
     calculate_job_metrics,
     discover_files,
     create_partitions,
-    create_partition_metadata,
     create_partition_distribution_dataframe,
     process_partitions_spark_connect_native,
     cleanup_intermediate_storage,
@@ -46,15 +45,19 @@ class PipelineConfig:
     # Optional parameters
     limit: Optional[int] = None
     temp_storage_path: Optional[str] = None
-    worker_memory_mb: int = 700
+    worker_memory_mb: int = 1024
     memory_safety_factor: float = 0.6
     processing_overhead_factor: float = 3.0
     extraction_rules: Optional[Dict[str, str]] = None
     mode: str = "json"  # or "text"
+    partition_seed: Optional[str] = None
+    checkpoint_base_path: str = "s3a://temp/checkpoints"
 
     def __post_init__(self):
         if not self.temp_storage_path:
             self.temp_storage_path = f"s3a://temp/{self.namespace}_{self.table_name}"
+        if not self.partition_seed:
+            self.partition_seed = f"{self.namespace}_{self.table_name}_{self.batch_id}"
 
 
 class DataTransformer(ABC):
@@ -211,38 +214,39 @@ class MemoryAwareELTPipeline:
         optimal_partition_count = 4 * target_partitions_per_worker
 
         print(f"📏 Max partition memory: {max_partition_memory_mb}MB")
+        print(
+            f"🔐 Using checkpoint-based partitioning with seed: {self.config.partition_seed}"
+        )
 
-        memory_safe_partitions = create_partitions(
+        memory_safe_partitions, checkpoint_mapping = create_partitions(
             files_with_sizes_df=discovery_result["files_with_sizes_df"],
             max_partition_memory_mb=max_partition_memory_mb,
             processing_overhead_factor=self.config.processing_overhead_factor,
             spark=spark,
             logger=logger,
             target_partition_count=optimal_partition_count,
+            partition_seed=self.config.partition_seed,
+            namespace=self.config.namespace,
+            table_name=self.config.table_name,
+            batch_id=self.config.batch_id,
+            checkpoint_base_path=self.config.checkpoint_base_path,
         )
-
-        partition_metadata = create_partition_metadata(
-            files_with_sizes_df=discovery_result["files_with_sizes_df"],
-            memory_safe_partitions=memory_safe_partitions,
-            processing_overhead_factor=self.config.processing_overhead_factor,
-            logger=logger,
-        )
-
+        
         logger.log(
             "memory_aware_partitions_created",
             "info",
             {
-                "total_partitions": len(partition_metadata),
+                "total_partitions": len(checkpoint_mapping),
                 "max_partition_memory_mb": max_partition_memory_mb,
             },
         )
 
         partition_distribution_df = create_partition_distribution_dataframe(
-            spark=spark, partition_metadata=partition_metadata, logger=logger
+            spark=spark, partition_metadata=checkpoint_mapping, logger=logger
         )
 
         return {
-            "partition_metadata": partition_metadata,
+            "partition_metadata": checkpoint_mapping,
             "partition_distribution_df": partition_distribution_df,
             "max_partition_memory_mb": max_partition_memory_mb,
         }
@@ -466,52 +470,56 @@ class MemoryAwareELTPipeline:
     ) -> bool:
         """
         Validate WAP staging branch table with expected record count
-        
+
         Args:
             spark: Spark session
             expected_count: Expected number of records
             batch_date: Batch date for WAP branch (defaults to config.batch_id)
-            
+
         Returns:
             bool: True if validation passes, False otherwise
         """
         batch_date = batch_date or self.config.batch_id
-        
+
         with Logger(
             spark=spark, app_name=self.config.app_name, job_id=self.job_id
         ) as logger:
             # Build WAP staging branch table name
             table_full_name = f"{self.config.namespace}.{self.config.table_name}"
             staging_branch_table = f"{table_full_name}.branch_staging_{batch_date}"
-            
+
             try:
                 # Query the WAP staging branch
                 count_result = spark.sql(
                     f"SELECT COUNT(*) as total_count FROM {staging_branch_table}"
                 )
                 actual_count = count_result.take(1)[0]["total_count"]
-                print(f"📊 WAP branch {staging_branch_table} total records: {actual_count:,}")
-                
+                print(
+                    f"📊 WAP branch {staging_branch_table} total records: {actual_count:,}"
+                )
+
                 # Validate count match
                 validation_passed = actual_count == expected_count
-                
+
                 if not validation_passed:
-                    print(f"❌ Count mismatch: expected {expected_count}, got {actual_count}")
-                
-                # Get distributed context for logging
-                try:
-                    spark_context = spark.sparkContext
-                    distributed_context = {
-                        "spark_app_id": spark_context.applicationId,
-                        "default_parallelism": spark_context.defaultParallelism,
-                    }
-                except:
-                    distributed_context = {}
-                
+                    print(
+                        f"❌ Count mismatch: expected {expected_count}, got {actual_count}"
+                    )
+
+                # Get distributed context for logging (Spark Connect compatible)
+                distributed_context = {
+                    "spark_app_name": spark.conf.get("spark.app.name", "unknown"),
+                    "spark_sql_execution_id": spark.conf.get("spark.sql.execution.id", "unknown"),
+                }
+
                 # Log validation result
                 logger.log(
                     Operation.TABLE_VALIDATION.value,
-                    OperationStatus.SUCCESS.value if validation_passed else OperationStatus.ERROR.value,
+                    (
+                        OperationStatus.SUCCESS.value
+                        if validation_passed
+                        else OperationStatus.ERROR.value
+                    ),
                     {
                         "table": staging_branch_table,
                         "validation_type": "wap_staging_branch",
@@ -521,12 +529,12 @@ class MemoryAwareELTPipeline:
                         **distributed_context,
                     },
                 )
-                
+
                 return validation_passed
-                
+
             except Exception as e:
                 print(f"❌ WAP branch validation failed: {e}")
-                
+
                 # Try fallback to main table
                 try:
                     print(f"🔄 Falling back to main table: {table_full_name}")
@@ -534,20 +542,18 @@ class MemoryAwareELTPipeline:
                         f"SELECT COUNT(*) as total_count FROM {table_full_name}"
                     )
                     actual_count = count_result.take(1)[0]["total_count"]
-                    print(f"📊 Main table {table_full_name} total records: {actual_count:,}")
-                    
+                    print(
+                        f"📊 Main table {table_full_name} total records: {actual_count:,}"
+                    )
+
                     validation_passed = actual_count == expected_count
-                    
-                    # Get distributed context for error case
-                    try:
-                        spark_context = spark.sparkContext
-                        distributed_context = {
-                            "spark_app_id": spark_context.applicationId,
-                            "default_parallelism": spark_context.defaultParallelism,
-                        }
-                    except:
-                        distributed_context = {}
-                    
+
+                    # Get distributed context for error case (Spark Connect compatible)
+                    distributed_context = {
+                        "spark_app_name": spark.conf.get("spark.app.name", "unknown"),
+                        "spark_sql_execution_id": spark.conf.get("spark.sql.execution.id", "unknown"),
+                    }
+
                     logger.log(
                         Operation.TABLE_VALIDATION.value,
                         OperationStatus.ERROR.value,
@@ -562,22 +568,18 @@ class MemoryAwareELTPipeline:
                             **distributed_context,
                         },
                     )
-                    
+
                     return validation_passed
-                    
+
                 except Exception as fallback_error:
                     print(f"❌ Main table fallback also failed: {fallback_error}")
-                    
-                    # Get distributed context for final error case
-                    try:
-                        spark_context = spark.sparkContext
-                        distributed_context = {
-                            "spark_app_id": spark_context.applicationId,
-                            "default_parallelism": spark_context.defaultParallelism,
-                        }
-                    except:
-                        distributed_context = {}
-                    
+
+                    # Get distributed context for final error case (Spark Connect compatible)
+                    distributed_context = {
+                        "spark_app_name": spark.conf.get("spark.app.name", "unknown"),
+                        "spark_sql_execution_id": spark.conf.get("spark.sql.execution.id", "unknown"),
+                    }
+
                     logger.log(
                         Operation.TABLE_VALIDATION.value,
                         OperationStatus.ERROR.value,
@@ -589,7 +591,7 @@ class MemoryAwareELTPipeline:
                             **distributed_context,
                         },
                     )
-                    
+
                     return False
 
 
@@ -613,7 +615,7 @@ def create_pipeline_main_function(transformer_class: type) -> Callable:
         spark_session: Optional[SparkSession] = None,
         limit: Optional[int] = None,  # Add limit parameter for compatibility
         temp_storage_path: Optional[str] = None,
-        worker_memory_mb: int = 700,
+        worker_memory_mb: int = 1024,
         memory_safety_factor: float = 0.6,
         processing_overhead_factor: float = 3.0,
         extraction_rules: Optional[Dict[str, str]] = None,

@@ -541,8 +541,16 @@ class LogParser:
             # Convert to Spark DataFrame with proper schema
             df = self._create_spark_dataframe(logs, spark_session)
 
+            # Add distributed processing metadata for performance analysis
+            from pyspark.sql.functions import spark_partition_id, lit
+            
+            # For logs, we use a simple incrementing memory_aware_partition_id
+            # since logs don't use the file-based checkpoint partitioning
+            df_with_partitions = df.withColumn("spark_partition_id", spark_partition_id()) \
+                                  .withColumn("memory_aware_partition_id", lit("log_partition_0"))
+
             # Write to Iceberg table
-            df.writeTo(table_name).option("write-audit-publish", "true").append()
+            df_with_partitions.writeTo(table_name).option("write-audit-publish", "true").append()
 
             result = {
                 "records_inserted": len(logs),
@@ -641,6 +649,7 @@ class LogParser:
                 StructField("parser_version", StringType(), True),
                 StructField("dagster_run_id", StringType(), True),
                 StructField("spark_partition_id", IntegerType(), True),
+                StructField("memory_aware_partition_id", StringType(), True),
                 StructField("task_execution_id", LongType(), True),
             ]
         )

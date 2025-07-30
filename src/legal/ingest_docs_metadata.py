@@ -30,8 +30,9 @@ if __name__ == "__main__":
         batch_id=batch_id,
         spark_session=None,  # Will create new session
         temp_storage_path="s3a://temp/legal_metadata_raw",
-        worker_memory_mb=700,  # Your constraint
+        worker_memory_mb=1024,  # Full 1GB worker memory
         memory_safety_factor=0.6,  # 60% of worker memory for safety
         processing_overhead_factor=3.0,  # Processing uses 3x raw data size
+        extraction_rules={"date": r"(\d{8})"},  # Extract date from file paths
         mode="json",
     )

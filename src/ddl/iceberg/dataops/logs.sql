@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS dataops.logs (
     
     -- Distributed processing metadata
     spark_partition_id INTEGER COMMENT 'Spark partition that processed this record',
+    memory_aware_partition_id STRING COMMENT 'Memory-aware partition ID for consistent processing',
     task_execution_id BIGINT COMMENT 'Unique task execution identifier for distributed debugging'
 )
 USING iceberg

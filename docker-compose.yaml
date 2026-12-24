@@ -254,6 +254,146 @@ services:
       /init_minio.sh;
       tail -f /dev/null"
     restart: unless-stopped
+
+  redis:
+    image: redis:latest
+    container_name: redis
+    restart: always
+    volumes:
+      - /mnt/user/appdata/redis:/data
+    labels:
+      - net.unraid.docker.managed=dockerman
+      - net.unraid.docker.icon=https://w7.pngwing.com/pngs/230/99/png-transparent-redis-original-wordmark-logo-icon-thumbnail.png
+    networks:
+      - spark-network
+    ports:
+      - "6379:6379"
+
+  # Airflow Webserver + API
+  airflow:
+    hostname: airflow
+    image: apache/airflow:slim-3.0.4-python3.12
+    restart: unless-stopped
+    command: >
+      bash -c "airflow db migrate && airflow api-server"
+    environment:
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CELERY__BROKER_URL: redis://redis:6379/1
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://admin:password@postgres:5432/iceberg
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:password@postgres:5432/iceberg
+      AIRFLOW__CELERY__BROKER_TRANSPORT_OPTIONS: "{\"visibility_timeout\": 3600}"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
+      AIRFLOW__CELERY__BROKER_CONNECTION_RETRY_ON_STARTUP: "True"
+      AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX: "True"
+    ports:
+      - "8081:8080"
+    networks:
+      - spark-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    labels:
+      - net.unraid.docker.managed=dockerman
+      - net.unraid.docker.webui=http://localhost:8081
+      - net.unraid.docker.icon=https://static-00.iconduck.com/assets.00/airflow-icon-2048x2048-ptyvisqh.png
+    volumes:
+      - /mnt/user/appdata/airflow/dags:/opt/airflow/dags
+      - /mnt/user/appdata/airflow/logs:/opt/airflow/logs
+      - /mnt/user/appdata/airflow/plugins:/opt/airflow/plugins
+
+  airflow-scheduler:
+    hostname: airflow-scheduler
+    image: apache/airflow:slim-3.0.4-python3.12
+    restart: unless-stopped
+    command: bash -c "airflow scheduler"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CELERY__BROKER_URL: redis://redis:6379/1
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://admin:password@postgres:5432/iceberg
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:password@postgres:5432/iceberg
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+    networks:
+      - spark-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  airflow-trigger:
+    hostname: airflow-trigger
+    image: apache/airflow:slim-3.0.4-python3.12
+    restart: unless-stopped
+    command: bash -c "airflow triggerer"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CELERY__BROKER_URL: redis://redis:6379/1
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://admin:password@postgres:5432/iceberg
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:password@postgres:5432/iceberg
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+    networks:
+      - spark-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  airflow-dag-processor:
+    hostname: airflow-dag-processor
+    image: apache/airflow:slim-3.0.4-python3.12
+    restart: unless-stopped
+    command: bash -c "airflow dag-processor"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CELERY__BROKER_URL: redis://redis:6379/1
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://admin:password@postgres:5432/iceberg
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:password@postgres:5432/iceberg
+    volumes:
+      - /mnt/user/appdata/airflow/dags:/opt/airflow/dags
+      - /mnt/user/appdata/airflow/logs:/opt/airflow/logs
+      - /mnt/user/appdata/airflow/plugins:/opt/airflow/plugins
+    networks:
+      - spark-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  airflow-worker-1:
+    container_name: airflow-worker-1
+    image: apache/airflow:slim-3.0.4-python3.12
+    restart: unless-stopped
+    command: bash -c "airflow celery worker"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CELERY__BROKER_URL: redis://redis:6379/1
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://admin:password@postgres:5432/iceberg
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://admin:password@postgres:5432/iceberg
+      AIRFLOW__CELERY__WORKER_CONCURRENCY: "12"
+    volumes:
+      - /mnt/user/appdata/airflow/dags:/opt/airflow/dags
+      - /mnt/user/appdata/airflow/logs:/opt/airflow/logs
+      - /mnt/user/appdata/airflow/plugins:/opt/airflow/plugins
+    networks:
+      - spark-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
 volumes:
   spark-logs:
   postgres_data:
